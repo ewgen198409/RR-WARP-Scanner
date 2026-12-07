@@ -36,10 +36,11 @@ function socksArgs(endpoint, port) {
 		args.masque_sni = d.masque_sni || '';
 	} else {
 		args.i1 = d.i1 || '';
-		args.jc = d.jc || 0;
-		args.jmin = d.jmin || 0;
-		args.jmax = d.jmax || 0;
-		args.mtu = d.mtu || 0;
+		// confBase emits these as strings; rpcd wants integers.
+		args.jc = parseInt(d.jc, 10) || 0;
+		args.jmin = parseInt(d.jmin, 10) || 0;
+		args.jmax = parseInt(d.jmax, 10) || 0;
+		args.mtu = parseInt(d.mtu, 10) || 0;
 		args.dns = d.dns || '';
 		if (proto === 'awg31') {
 			args.awg31_padding = d.awg31_padding || '';

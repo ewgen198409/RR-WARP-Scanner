@@ -123,9 +123,14 @@ return baseclass.extend({
 		var d = confData || {};
 		var args = {
 			endpoint: endpoint, format: format || 'native', proto: d.proto || 'awg',
-			jc: d.jc || 0, jmin: d.jmin || 0, jmax: d.jmax || 0, i1: d.i1 || '',
+			// confBase returns numbers as strings ("6", "1280"). rpcd rejects a
+			// string where its method declares an integer, so parse them here.
+			jc: parseInt(d.jc, 10) || 0,
+			jmin: parseInt(d.jmin, 10) || 0,
+			jmax: parseInt(d.jmax, 10) || 0,
+			i1: d.i1 || '',
 			ipv6: String(d.address || '').indexOf(':') >= 0,
-			mtu: d.mtu || 0, dns: d.dns || '',
+			mtu: parseInt(d.mtu, 10) || 0, dns: d.dns || '',
 			// The engine records the exact SNI the tunnel was tested with. Send it
 			// back so a usque export is the same configuration that was scanned.
 			masque_sni: d.masque_sni || '',

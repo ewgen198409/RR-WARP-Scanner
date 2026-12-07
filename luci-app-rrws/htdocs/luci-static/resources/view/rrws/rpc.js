@@ -64,7 +64,10 @@ function ubusCall(object, method, params) {
 			var data = msg.result[1];
 			if (rc === 0) return data;
 			var detail = data && (data.error || data.message);
-			throw new Error(detail ? String(detail) : ('ubus ' + object + '.' + method + ' failed (rc=' + rc + ')'));
+			if (detail) throw new Error(String(detail));
+			var raw = '';
+			try { raw = ' ' + JSON.stringify(data); } catch (e) {}
+			throw new Error('ubus ' + object + '.' + method + ' failed (rc=' + rc + ')' + raw);
 		}
 		throw new Error('ubus ' + object + '.' + method + ' failed');
 	});
