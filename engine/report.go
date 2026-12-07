@@ -55,10 +55,10 @@ type endpointResult struct {
 	tunPing  time.Duration // in-tunnel RTT to pingTarget, valid only when measured
 	loss     float32       // in-tunnel packet loss 0..1, valid only when measured
 	speed    float64       // in-tunnel download Mbit/s (-speed), 0 when not measured
-	tg       time.Duration // in-tunnel RTT to the slowest Telegram DC, valid only when tgOK
-	tgDCs    uint8         // mask of telegramDCs that answered through the tunnel
-	tgOK     bool          // every Telegram DC answered (tgDCs == allDCs)
-	tgSeen   bool          // -tg ran here, which tells "blocked" apart from "not checked"
+	tg       time.Duration // RTT to the slowest Telegram DC that answered
+	tgDCs    uint8         // mask of Telegram DCs that answered through the tunnel
+	tgOK     bool          // every Telegram DC answered
+	tgSeen   bool          // distinguishes blocked from not checked
 	measured bool          // tunPing/loss were sampled (-tun-ping)
 	ok       bool
 	durable  bool
@@ -129,7 +129,17 @@ func speedHeaders(show bool) []string {
 	return []string{"SPEED"}
 }
 
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
 func sortNote(ping bool) string {
+	if tgSort {
+		return "sorted by Telegram RTT, then endpoint quality"
+	}
 	if bestBy == bestKeySpeed {
 		return "sorted by download speed"
 	}
@@ -140,6 +150,9 @@ func sortNote(ping bool) string {
 }
 
 func bestNote(ping bool) string {
+	if tgSort {
+		return "fastest Telegram response"
+	}
 	if bestBy == bestKeySpeed {
 		return "highest download speed"
 	}
@@ -267,13 +280,14 @@ var bestKeys = []string{bestKeyPing, bestKeySpeed}
 
 var bestBy = bestKeyPing
 
+// tgSort ranks Telegram-capable results by Telegram RTT when Telegram probing
+// is requested; for -tg-only the additional filter is applied separately.
+var tgSort bool
+
 // Loss before ping, mirroring CloudflareWarpSpeedTest. Unmeasured endpoints
 // carry loss 0, so without -tun-ping this degrades to ping-only ordering.
 func lessByLossRTT(a, b endpointResult) bool {
-	// Telegram outranks both: a fast endpoint that cannot reach it is useless to
-	// whoever asked for -tg. Without -tg every result carries tgOK false, so the
-	// ordering stays exactly what it was.
-	if a.tgOK != b.tgOK {
+	if tgSort && a.tgOK != b.tgOK {
 		return a.tgOK
 	}
 	if tgSort && a.tgOK && a.tg != b.tg {
@@ -315,17 +329,8 @@ func bestByPing(picks []endpointResult) endpointResult {
 	return best
 }
 
-// tgSort ranks by Telegram round-trip once the endpoint is Telegram-capable.
-// Set from -tg-only: someone who asked for Telegram-only results wants those
-// ranked by how fast Telegram answers through them.
-var tgSort bool
-
-const (
-	reportRowFmt   = "%-22s %-13s %s%s%-10s %-6s %s\n"
-	nodePickRowFmt = "%-6s %-22s %-13s %s%s%-10s %s\n"
-)
-
-func writeHeader(w io.Writer, working, probed int, ping, speed bool) {
+func writeHeader(w io.Writer, working, probed int, ping, speed bool, tgOpt ...bool) {
+	tg := len(tgOpt) > 0 && tgOpt[0]
 	fmt.Fprintf(w, "# WARP endpoints: %d working / %d probed\n", working, probed)
 	fmt.Fprintf(w, "# %s\n", sortNote(ping))
 	if outer != nil {
@@ -336,6 +341,9 @@ func writeHeader(w io.Writer, working, probed int, ping, speed bool) {
 	}
 	if ping {
 		fmt.Fprintf(w, "# TUN PING / LOSS = RTT and packet loss measured inside the tunnel, to %s\n", pingTargetLabel())
+	}
+	if tg {
+		fmt.Fprintln(w, "# TG = MTProto response time through the tunnel; partial reachability is shown as N/5")
 	}
 	if speed {
 		note := "the ordering does not depend on it"
@@ -353,7 +361,8 @@ func writeFullReport(w io.Writer, results []endpointResult, ping bool) {
 	working := workingSorted(results)
 	torn := tornSorted(results)
 	speed := anySpeed(results)
-	writeHeader(w, len(working), len(results), ping, speed)
+	tg := anyTG(results)
+	writeHeader(w, len(working), len(results), ping, speed, tg)
 	if len(working) == 0 && len(torn) == 0 {
 		fmt.Fprintln(w, "\nNo working endpoints found.")
 		return
@@ -361,22 +370,57 @@ func writeFullReport(w io.Writer, results []endpointResult, ping bool) {
 
 	if len(working) > 0 {
 		fmt.Fprintln(w)
-		writeRows(w, working, ping, speed)
+		writeRows(w, working, ping, speed, tg)
 	}
 	if len(torn) > 0 {
 		fmt.Fprintf(w, "\n# %d torn down (handshake ok, data flowed, then cut and never recovered)\n", len(torn))
-		writeRows(w, torn, ping, speed)
+		writeRows(w, torn, ping, speed, tg)
 	}
 	if len(working) > 0 {
 		writeNodePicks(w, working, ping, speed)
 	}
 }
 
-func writeRows(w io.Writer, results []endpointResult, ping, speed bool) {
-	fmt.Fprintf(w, reportRowFmt, "ENDPOINT", "ENDPOINT PING", tunFields("TUN PING", "LOSS", ping), speedField("SPEED", speed), "SEEN AS", "NODE", "NODE LOCATION")
-	for _, r := range results {
-		fmt.Fprintf(w, reportRowFmt, r.endpoint, r.epPingStr(), tunFieldsOf(r, ping), speedField(speedStr(r.speed), speed), exitRegion(r.exit), exitColo(r.exit), exitColoLocation(r.exit))
+func writeRows(w io.Writer, results []endpointResult, ping, speed bool, tgOpt ...bool) {
+	tg := anyTG(results)
+	if len(tgOpt) > 0 {
+		tg = tgOpt[0]
 	}
+	fmt.Fprintf(w, "%-22s %-13s %s%s", "ENDPOINT", "ENDPOINT PING", tunFields("TUN PING", "LOSS", ping), speedField("SPEED", speed))
+	if tg {
+		fmt.Fprintf(w, "%-10s ", "TG")
+	}
+	fmt.Fprintln(w, "SEEN AS  NODE   NODE LOCATION")
+	for _, r := range results {
+		fmt.Fprintf(w, "%-22s %-13s %s%s", r.endpoint, r.epPingStr(), tunFieldsOf(r, ping), speedField(speedStr(r.speed), speed))
+		if tg {
+			fmt.Fprintf(w, "%-10s ", tgStr(r))
+		}
+		fmt.Fprintf(w, "%-10s %-6s %s\n", exitRegion(r.exit), exitColo(r.exit), exitColoLocation(r.exit))
+	}
+}
+
+func anyTG(results []endpointResult) bool {
+	for _, r := range results {
+		if r.tgSeen {
+			return true
+		}
+	}
+	return false
+}
+
+func tgStr(r endpointResult) string {
+	if !r.tgSeen {
+		return "-"
+	}
+	if !r.tgOK {
+		return tgPartialStr(r.tgDCs)
+	}
+	return latencyStr(r.tg)
+}
+
+func filterByTelegram(ph phaseResult) phaseResult {
+	return filterResults(ph, func(r endpointResult) bool { return r.tgOK })
 }
 
 func subnetEndpoints(working []endpointResult, p netip.Prefix) []endpointResult {
@@ -394,6 +438,9 @@ func writeConsole(w io.Writer, ph phaseResult, r *lipgloss.Renderer, ping bool) 
 	results := ph.results
 	working := workingSorted(results)
 	torn := tornSorted(results)
+	if anyTG(results) {
+		ping = true
+	}
 	fmt.Fprintln(w)
 	if len(working) == 0 {
 		fmt.Fprintln(w, st.fail.Render("No working endpoints found."))
@@ -409,6 +456,9 @@ func writeConsole(w io.Writer, ph phaseResult, r *lipgloss.Renderer, ping bool) 
 	fmt.Fprintf(w, "Seen as:   %s\n", st.accent.Render(uniqueSorted(working, func(r endpointResult) string { return r.exit.loc }, flagEmoji)))
 	if ping {
 		fmt.Fprintf(w, "Ping to:   %s\n", st.accent.Render(pingTargetLabel()))
+	}
+	if anyTG(results) {
+		fmt.Fprintln(w, "Telegram:  MTProto response through the tunnel")
 	}
 	fmt.Fprintf(w, "Working:   %s\n", st.ok.Render(strconv.Itoa(len(working)))+st.dim.Render(" / ")+strconv.Itoa(len(results))+" probed")
 	writeTornNote(w, st, len(torn))
@@ -489,8 +539,13 @@ func metricCols(first, n int) map[int]bool {
 
 func writePicksTable(w io.Writer, st conStyles, working, torn []endpointResult, ping bool) {
 	speed := anySpeed(working) || anySpeed(torn)
+	tg := anyTG(working) || anyTG(torn)
 	metrics := func(r endpointResult) []string {
-		return append(tunCells(r, ping), speedCells(r, speed)...)
+		cells := append(tunCells(r, ping), speedCells(r, speed)...)
+		if tg {
+			cells = append(cells, tgStr(r))
+		}
+		return cells
 	}
 
 	var rows []pickRow
@@ -512,7 +567,7 @@ func writePicksTable(w io.Writer, st conStyles, working, torn []endpointResult, 
 			continue
 		}
 		cells := []string{subnet, "no working endpoints", ""}
-		cells = append(cells, make([]string, len(tunHeaders(ping))+len(speedHeaders(speed)))...)
+		cells = append(cells, make([]string, len(tunHeaders(ping))+len(speedHeaders(speed))+boolInt(tg))...)
 		cells = append(cells, "", "", "")
 		rows = append(rows, pickRow{cells, statusNone, 0, 0, 0})
 	}
@@ -530,8 +585,11 @@ func writePicksTable(w io.Writer, st conStyles, working, torn []endpointResult, 
 
 	headers := append([]string{"SUBNET", "ENDPOINT", "ENDPOINT PING"}, tunHeaders(ping)...)
 	headers = append(headers, speedHeaders(speed)...)
+	if tg {
+		headers = append(headers, "TG")
+	}
 	headers = append(headers, "SEEN AS", "NODE", "NODE LOCATION")
-	accentCols := metricCols(2, 1+len(tunHeaders(ping))+len(speedHeaders(speed)))
+	accentCols := metricCols(2, 1+len(tunHeaders(ping))+len(speedHeaders(speed))+boolInt(tg))
 
 	fmt.Fprintln(w, "\n"+st.title.Render("Best endpoint per subnet and node ("+bestNote(ping)+")"))
 	t := table.New().
@@ -632,10 +690,19 @@ func speedTargets(results []endpointResult) []endpointResult {
 
 func writeNodePicks(w io.Writer, working []endpointResult, ping, speed bool) {
 	picks := nodePicks(working)
+	tg := anyTG(working)
 	fmt.Fprintf(w, "\n# Best endpoint per node (%s)\n", bestNote(ping))
-	fmt.Fprintf(w, nodePickRowFmt, "NODE", "ENDPOINT", "ENDPOINT PING", tunFields("TUN PING", "LOSS", ping), speedField("SPEED", speed), "SEEN AS", "NODE LOCATION")
+	fmt.Fprintf(w, "%-6s %-22s %-13s %s%s", "NODE", "ENDPOINT", "ENDPOINT PING", tunFields("TUN PING", "LOSS", ping), speedField("SPEED", speed))
+	if tg {
+		fmt.Fprintf(w, "%-10s ", "TG")
+	}
+	fmt.Fprintln(w, "SEEN AS NODE LOCATION")
 	for _, r := range picks {
-		fmt.Fprintf(w, nodePickRowFmt, exitColo(r.exit), r.endpoint, r.epPingStr(), tunFieldsOf(r, ping), speedField(speedStr(r.speed), speed), exitRegion(r.exit), exitColoLocation(r.exit))
+		fmt.Fprintf(w, "%-6s %-22s %-13s %s%s", exitColo(r.exit), r.endpoint, r.epPingStr(), tunFieldsOf(r, ping), speedField(speedStr(r.speed), speed))
+		if tg {
+			fmt.Fprintf(w, "%-10s ", tgStr(r))
+		}
+		fmt.Fprintf(w, "%-10s %s\n", exitRegion(r.exit), exitColoLocation(r.exit))
 	}
 }
 
@@ -652,71 +719,4 @@ func writeToFile(path string, ph phaseResult, ping bool) error {
 	defer f.Close()
 	writeFullReport(f, ph.results, ping)
 	return nil
-}
-
-func anyTG(results []endpointResult) bool {
-	for _, r := range results {
-		if r.tgSeen {
-			return true
-		}
-	}
-	return false
-}
-
-func tgStr(r endpointResult) string {
-	switch {
-	case !r.tgSeen:
-		return "-"
-	case !r.tgOK:
-		return tgPartialStr(r.tgDCs)
-	}
-	return latencyStr(r.tg)
-}
-
-func tgField(s string, show bool) string {
-	if !show {
-		return ""
-	}
-	return fmt.Sprintf("%-9s ", s)
-}
-
-func tgCells(r endpointResult, show bool) []string {
-	if !show {
-		return nil
-	}
-	return []string{tgStr(r)}
-}
-
-func tgHeaders(show bool) []string {
-	if !show {
-		return nil
-	}
-	return []string{"TG"}
-}
-
-func filterByTelegram(ph phaseResult) phaseResult {
-	return filterResults(ph, func(r endpointResult) bool { return r.tgOK })
-}
-
-func writeTGNote(w io.Writer, st conStyles, working []endpointResult) {
-	if !anyTG(working) {
-		return
-	}
-	reached, missing := 0, allDCs
-	for _, r := range working {
-		if r.tgOK {
-			reached++
-		}
-		missing &^= r.tgDCs
-	}
-	count := st.ok.Render(strconv.Itoa(reached))
-	if reached == 0 {
-		count = st.fail.Render("0")
-	}
-	fmt.Fprintf(w, "Telegram:  %s\n", count+st.dim.Render(" / ")+strconv.Itoa(len(working))+" working endpoints reached all "+strconv.Itoa(len(telegramDCs))+" DCs")
-	// A DC no exit reaches is the usual reason the column is all partial:
-	// accounts homed there cannot connect through any of these endpoints.
-	if missing != 0 {
-		fmt.Fprintf(w, "           %s\n", st.fail.Render(dcNames(missing)+" never answered from any endpoint"))
-	}
 }

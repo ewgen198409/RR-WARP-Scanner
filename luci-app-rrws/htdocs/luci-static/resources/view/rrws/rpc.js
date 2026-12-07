@@ -68,7 +68,6 @@ function callSaveSettings(opts) {
 }
 
 var callAccountStatus = declare({ object: 'luci.rrws', method: 'accountStatus', params: {}, reject: false });
-var callDeviceCheck   = declare({ object: 'luci.rrws', method: 'deviceCheck', params: {}, reject: false });
 var callConfBase      = declare({ object: 'luci.rrws', method: 'confBase', params: {}, reject: false });
 var callVersion       = declare({ object: 'luci.rrws', method: 'version', params: {}, reject: false });
 var callGetSettings   = declare({ object: 'luci.rrws', method: 'getSettings', params: {}, reject: false });
@@ -107,12 +106,19 @@ var callRenewAccount  = declare({ object: 'luci.rrws', method: 'renewAccount', p
 var callDeleteAccount = declare({ object: 'luci.rrws', method: 'deleteAccount', params: {}, reject: false });
 var callRegisterLog   = declare({ object: 'luci.rrws', method: 'registerLog', params: {}, reject: false });
 var callApplyBest     = declare({ object: 'luci.rrws', method: 'applyBest', params: { iface: 'iface', endpoint: 'endpoint' }, reject: false });
+var callFindJunk      = declare({ object: 'luci.rrws', method: 'findJunk', params: {}, reject: false });
+var callFindSNI       = declare({ object: 'luci.rrws', method: 'findSNI', params: {}, reject: false });
+var callStartSocks    = function(args) { return ubusCall('luci.rrws', 'startSocks', args); };
+var callToolStatus    = declare({ object: 'luci.rrws', method: 'toolStatus', params: {}, reject: false });
+var callToolResult    = declare({ object: 'luci.rrws', method: 'toolResult', params: {}, reject: false });
+var callRenderConfig  = function(args) { return ubusCall('luci.rrws', 'renderConfig', args); };
+var callStopSocks     = declare({ object: 'luci.rrws', method: 'stopSocks', params: {}, reject: false });
+var callStopTool      = declare({ object: 'luci.rrws', method: 'stopTool', params: {}, reject: false });
 
 return baseclass.extend({
 	declare: declare,
 	ubusCall: ubusCall,
 	callAccountStatus: callAccountStatus,
-	callDeviceCheck: callDeviceCheck,
 	callConfBase: callConfBase,
 	callVersion: callVersion,
 	callGetSettings: callGetSettings,
@@ -127,5 +133,13 @@ return baseclass.extend({
 	callRenewAccount: callRenewAccount,
 	callDeleteAccount: callDeleteAccount,
 	callRegisterLog: callRegisterLog,
-	callApplyBest: callApplyBest
+	callApplyBest: callApplyBest,
+	callFindJunk: callFindJunk,
+	callFindSNI: callFindSNI,
+	callStartSocks: callStartSocks,
+	callToolStatus: callToolStatus,
+	callToolResult: callToolResult,
+	callRenderConfig: callRenderConfig,
+	callStopSocks: callStopSocks,
+	callStopTool: callStopTool
 });

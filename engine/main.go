@@ -29,13 +29,11 @@ func setupScan(opts options) (protoRun, []netip.Addr, error) {
 		return run, nil, err
 	}
 
+	tgSort = opts.tg || opts.tgOnly
 	pools = poolsFor(run, opts.ipv6)
 	if len(opts.targets) > 0 {
 		pools = opts.targets
 	}
-	// -tg-only is not just a filter: having asked for Telegram-capable endpoints
-	// only, the fastest of those is what the user wants ranked first.
-	tgSort = opts.tgOnly
 	// With -interface, interfaceAddr is the authoritative family check (per-interface,
 	// precise error); the host-wide check only runs without it.
 	if opts.iface != "" {
@@ -118,6 +116,9 @@ func validateThreshold(pct int) error {
 }
 
 func runFindJunkCmd(ctx context.Context, opts options) error {
+	if opts.jsonOut {
+		opts.plain = true
+	}
 	if err := validateThreshold(opts.threshold); err != nil {
 		return err
 	}
@@ -132,6 +133,9 @@ func runFindJunkCmd(ctx context.Context, opts options) error {
 }
 
 func runFindSNICmd(ctx context.Context, opts options) error {
+	if opts.jsonOut {
+		opts.plain = true
+	}
 	validateSNIProto(opts)
 	if err := validateThreshold(opts.threshold); err != nil {
 		return err
@@ -149,7 +153,53 @@ func runFindSNICmd(ctx context.Context, opts options) error {
 	return runFindSNI(ctx, opts, run, ips, time.Duration(opts.timeoutSec)*time.Second)
 }
 
+func runRenderConfigCmd(ctx context.Context, opts options) error {
+	if strings.TrimSpace(opts.endpoint) == "" {
+		return fmt.Errorf("-endpoint ADDR is required")
+	}
+	if err := loadScanAccount(opts.accountPath); err != nil {
+		return err
+	}
+	run, err := parseProto(opts.proto)
+	if err != nil {
+		return err
+	}
+	if run.isMASQUE() && masqueAcct == nil {
+		return fmt.Errorf("%s holds no MASQUE device: run \"warpscout register\" again", opts.accountPath)
+	}
+	if opts.i1 != "" {
+		if opts.i1 == i1Keyword {
+			awgI1 = ""
+		} else {
+			awgI1 = opts.i1
+		}
+	} else if run.isAWG() {
+		awgI1 = i1Default
+	}
+	if opts.genJunk {
+		genJunkParams()
+	}
+	if opts.genI1 != "" {
+		if err := regenI1(opts); err != nil {
+			return err
+		}
+	}
+	endpoint, err := parseEndpointSpec("-endpoint", opts.endpoint)
+	if err != nil {
+		return err
+	}
+	data, err := renderConfFor(opts, endpoint, run)
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(data)
+	return err
+}
+
 func runScanCmd(ctx context.Context, opts options) error {
+	if opts.jsonOut {
+		opts.plain = true
+	}
 	if err := loadScanAccount(opts.accountPath); err != nil {
 		return err
 	}
@@ -172,27 +222,22 @@ func runScanCmd(ctx context.Context, opts options) error {
 		defer n.tunnel.Close()
 		outer = n
 	}
-	// The LuCI front end polls a file rather than reading stdout, and needs the
-	// report even when nothing worked ("no working endpoints" is the answer it
-	// must show, not a crash).
 	pw := newProgressWriter(opts.progressFile)
-	if pw != nil {
-		defer pw.done()
-	}
-	// A single emitter shared by the scan and the speed phase: it owns the
-	// "which phase are we in" state that the progress file reports.
 	pe := newProgressEmitter(pw)
 	if pw != nil {
 		defer pe.finish()
 	}
-
-	ph, err := runScanUI(ctx, cancel, opts, run, ips, time.Duration(opts.timeoutSec)*time.Second, "", "", pe)
+	tgSort = opts.tg
+	var ph phaseResult
+	if opts.autoI1 && run.isAWG() && opts.through == "" {
+		ph, err = runScanAutoI1(ctx, cancel, opts, run, ips, time.Duration(opts.timeoutSec)*time.Second, pe)
+	} else {
+		ph, err = runScanUI(ctx, cancel, opts, run, ips, time.Duration(opts.timeoutSec)*time.Second, "", "", pe)
+	}
 	if err != nil {
-		// The page reads JSON, so a failure has to arrive as JSON too - exiting
-		// with a bare status would leave it parsing an empty stdout.
 		if opts.jsonOut {
 			_ = writeJSONError(os.Stdout, err.Error())
-			return err
+			return nil
 		}
 		// runScan already reported the failure through the emit seam.
 		os.Exit(1)
@@ -203,36 +248,25 @@ func runScanCmd(ctx context.Context, opts options) error {
 		pools = poolsWithHits(ph)
 	}
 
-	// The speed phase fills r.speed, so it runs BEFORE any report: the JSON
-	// contract and the tables both read it. On a filtered-empty result the
-	// phase is a no-op.
+	// Nothing to report: say so on stderr and fail, instead of leaving a report
+	// file whose only content is "No working endpoints found".
+	if !anyEndpoint(ph) {
+		if opts.jsonOut {
+			_ = writeJSON(os.Stdout, jsonFromPhaseOpts(ph, opts))
+		} else if opts.streamJSON {
+			_ = writeJSONResult(os.Stdout, ph, true)
+		}
+		return fmt.Errorf("%s", noEndpointMsg(opts))
+	}
+
 	if (opts.speed || opts.bestBy == bestKeySpeed) && showsSpeed(opts) {
 		if !opts.speed {
 			fmt.Fprintln(os.Stderr, errPal.dim("\n-best-by speed ranks by throughput, so the speedtest phase runs even without -speed"))
 		}
-		// pe, not nil: the speed phase reports its own progress, and passing nil
-		// meant its barBegin/probed events never reached the progress file - the
-		// UI showed a finished scan (100%) while downloads were still running.
 		runWithUI(opts, cancel, false, "", "q to skip the rest", pe, func(emit emitter) {
 			measureSpeed(ctx, ph, time.Duration(opts.timeoutSec)*time.Second, opts.speedTop, emit)
 		})
 	}
-
-	// JSON is the machine contract: an empty result is a valid answer, so it is
-	// emitted before the human "nothing found" failure path.
-	if opts.jsonOut {
-		if err := writeJSON(os.Stdout, jsonFromPhase(ph)); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	// Nothing to report: say so on stderr and fail, instead of leaving a report
-	// file whose only content is "No working endpoints found".
-	if !anyEndpoint(ph) {
-		return fmt.Errorf("%s", noEndpointMsg(opts))
-	}
-
 	// Held rather than returned: the scan itself succeeded, so the report file is
 	// still written and only the exit status carries the failure.
 	var outErr error
@@ -240,6 +274,12 @@ func runScanCmd(ctx context.Context, opts options) error {
 	case opts.best:
 		outErr = printBest(os.Stdout, ph)
 	case opts.conf == confStdout:
+	case opts.jsonOut:
+		// LuCI reads the stable endpoint schema from jsonout.go, not the
+		// upstream warpscout-v1 document. --stream-json still speaks upstream.
+		outErr = writeJSON(os.Stdout, jsonFromPhaseOpts(ph, opts))
+	case opts.streamJSON:
+		outErr = writeJSONResult(os.Stdout, ph, true)
 	default:
 		writeConsole(os.Stdout, ph, consoleRenderer(os.Stdout), opts.tunPingCheck)
 	}
@@ -250,12 +290,15 @@ func runScanCmd(ctx context.Context, opts options) error {
 		}
 	}
 
+	if opts.jsonOut || opts.streamJSON {
+		return outErr
+	}
 	if opts.noReport {
 		return outErr
 	}
 
 	reportPath := opts.output
-	if reportPath == "" && (opts.best || opts.conf == confStdout) {
+	if reportPath == "" && (opts.best || opts.conf == confStdout || opts.jsonOut || opts.streamJSON) {
 		return outErr
 	}
 	if reportPath == "" {
@@ -272,7 +315,7 @@ func runScanCmd(ctx context.Context, opts options) error {
 // wantMeta is what only scan sets, and only scan prints the tables that repeat
 // the live feed endpoint for endpoint.
 func tablesFollow(opts options) bool {
-	return opts.wantMeta && !opts.best && opts.conf != confStdout
+	return opts.wantMeta && !opts.best && opts.conf != confStdout && !opts.jsonOut && !opts.streamJSON
 }
 
 func showsSpeed(opts options) bool {
@@ -287,8 +330,6 @@ func showsSpeed(opts options) bool {
 
 func measureSpeed(ctx context.Context, ph phaseResult, timeout time.Duration, speedTop int, emit emitter) {
 	picks := speedTargets(ph.results)
-	// -speed-top trims AFTER ranking, so the cap keeps the endpoints the tables
-	// would have picked first rather than an arbitrary slice of the list.
 	if speedTop > 0 && len(picks) > speedTop {
 		picks = picks[:speedTop]
 	}
@@ -366,8 +407,7 @@ func anyEndpoint(ph phaseResult) bool {
 }
 
 func filtered(opts options) bool {
-	return opts.tgOnly ||
-		len(opts.colos)+len(opts.countries)+len(opts.dropColos)+len(opts.dropCountries) > 0
+	return opts.tgOnly || len(opts.colos)+len(opts.countries)+len(opts.dropColos)+len(opts.dropCountries) > 0
 }
 
 func applyFilters(ph phaseResult, opts options) phaseResult {
@@ -385,8 +425,6 @@ func applyFilters(ph phaseResult, opts options) phaseResult {
 			ph = f.by(ph, f.list, f.want)
 		}
 	}
-	// Last, so it filters what the node/country passes left rather than the other
-	// way round: -tg-only is the narrowest condition and the most expensive one.
 	if opts.tgOnly {
 		ph = filterByTelegram(ph)
 	}
@@ -413,14 +451,11 @@ func noEndpointMsg(opts options) string {
 	if len(filters) > 0 {
 		return "every endpoint was excluded by " + strings.Join(filters, " and ")
 	}
-	if opts.tgOnly {
-		return "no working endpoint reached Telegram - drop -tg-only to see what the scan did find"
-	}
 	if opts.proto == protoMASQUE || opts.proto == protoMASQUEH2 {
 		return masqueBlockedMsg
 	}
 	if opts.genI1 == "" {
-		if opts.proto == protoAWG {
+		if isAWGName(opts.proto) {
 			return "no working endpoints found - try -gen-i1 quic"
 		}
 		return "no working endpoints found - try -p awg -gen-i1 quic"
@@ -493,7 +528,7 @@ func printBest(w io.Writer, ph phaseResult) error {
 func runScanUI(ctx context.Context, cancel context.CancelFunc, opts options, run protoRun, ips []netip.Addr, timeout time.Duration, header, quitHint string, pe *progressEmitter) (phaseResult, error) {
 	var ph phaseResult
 	var scanErr error
-	if err := runWithUI(opts, cancel, opts.tunPingCheck, header, quitHint, pe, func(emit emitter) {
+	if err := runWithUI(opts, cancel, opts.tunPingCheck || opts.tg, header, quitHint, pe, func(emit emitter) {
 		ph, scanErr = runScan(ctx, opts, run, ips, timeout, emit)
 	}); err != nil {
 		return phaseResult{}, err
@@ -502,8 +537,6 @@ func runScanUI(ctx context.Context, cancel context.CancelFunc, opts options, run
 }
 
 func runWithUI(opts options, cancel context.CancelFunc, ping bool, header, quitHint string, pe *progressEmitter, work func(emitter)) error {
-	// One progressEmitter for the whole run: the speed phase must not re-use a
-	// label the scan already closed.
 	wrap := func(inner emitter) emitter {
 		if pe == nil {
 			return inner
@@ -511,15 +544,18 @@ func runWithUI(opts options, cancel context.CancelFunc, ping bool, header, quitH
 		pe.inner = inner
 		return pe.emit
 	}
-
+	if opts.streamJSON {
+		work(wrap(newJSONStreamEmitter(os.Stdout).emit))
+		return nil
+	}
 	if usePlainOutput(opts) {
 		work(wrap(plainEmit))
 		return nil
 	}
 
-	m := newScanModel(cancel, ping)
-	m.header = header
+	m := newScanModel(cancel, ping || opts.tg)
 	m.tg = opts.tg
+	m.header = header
 	m.dropLists = tablesFollow(opts)
 	if quitHint != "" {
 		m.quitHint = quitHint
@@ -555,7 +591,7 @@ func runWithUI(opts options, cancel context.CancelFunc, ping bool, header, quitH
 }
 
 func usePlainOutput(opts options) bool {
-	return opts.plain || os.Getenv("NO_COLOR") != "" || !isTerminal(os.Stderr)
+	return opts.plain || opts.jsonOut || opts.streamJSON || os.Getenv("NO_COLOR") != "" || !isTerminal(os.Stderr)
 }
 
 func runScan(ctx context.Context, opts options, run protoRun, ips []netip.Addr, timeout time.Duration, emit emitter) (phaseResult, error) {
@@ -605,9 +641,6 @@ func runScan(ctx context.Context, opts options, run protoRun, ips []netip.Addr, 
 			if pings > 0 {
 				r.tunPing, r.loss, r.measured, r.durable = rtt, loss, true, !torn
 			}
-			// The tunnel is still up and still pointed at this endpoint - the peer
-			// only changes on the next handshake - so Telegram is dialled over the
-			// very connection the row is about.
 			if opts.tg {
 				r.tgSeen = true
 				r.tg, r.tgDCs = tn.stack().telegramRTT(ctx, timeout)
@@ -622,7 +655,7 @@ func runScan(ctx context.Context, opts options, run protoRun, ips []netip.Addr, 
 			} else if hrtt, pok := outer.pingTo(ip, timeout); pok {
 				r.epPing = hrtt
 			}
-			found := foundMsg{endpoint: endpoint, epPing: r.epPing, tunPing: r.tunPing, loss: r.loss, measured: r.measured, tg: r.tg, tgDCs: r.tgDCs, tgOK: r.tgOK, torn: !r.durable}
+			found := foundMsg{endpoint: endpoint, epPing: r.epPing, tunPing: r.tunPing, loss: r.loss, measured: r.measured, tg: r.tg, tgDCs: r.tgDCs, tgOK: r.tgOK, torn: !r.durable, result: r}
 			if opts.wantMeta {
 				found.exit, found.colo = exitRegion(t), exitColo(t)
 			}

@@ -36,6 +36,7 @@ type (
 		measured bool
 		exit     string
 		colo     string
+		result   endpointResult
 		tg       time.Duration
 		tgDCs    uint8
 		tgOK     bool
@@ -53,10 +54,7 @@ type emitter func(tea.Msg)
 
 var (
 	plainNodes sync.Map
-	// Assigned in main() AFTER any replacement of os.Stderr: a value captured at
-	// package init would keep pointing at the original descriptor and lose the
-	// timestamps added for the merged log.
-	plainOut   io.Writer
+	plainOut   io.Writer = os.Stderr
 	plainTotal atomic.Int64
 	plainStep  atomic.Int64
 	plainDone  atomic.Int64
@@ -91,7 +89,11 @@ func plainEmit(msg tea.Msg) {
 			return
 		}
 		if _, seen := plainNodes.LoadOrStore(m.exit+" "+m.colo, true); !seen {
-			fmt.Fprintf(plainOut, "  node: %s %s (%s)\n", m.exit, m.colo, m.endpoint)
+			if m.tgOK || m.tgDCs != 0 {
+				fmt.Fprintf(plainOut, "  node: %s %s (%s, Telegram %s)\n", m.exit, m.colo, m.endpoint, m.tgStr())
+			} else {
+				fmt.Fprintf(plainOut, "  node: %s %s (%s)\n", m.exit, m.colo, m.endpoint)
+			}
 		}
 	case speedMsg:
 		fmt.Fprintf(plainOut, "  %-22s %s\n", m.endpoint, speedStr(m.mbps))
@@ -285,10 +287,18 @@ func countNode(nodes []nodeStat, msg foundMsg) []nodeStat {
 	return nodes
 }
 
-// Mirrors lessByLossRTT so the live feed and the final tables agree on the order.
 func lessLatency(a, b foundMsg) bool {
-	if a.tgOK != b.tgOK {
+	if tgSort && a.tgOK != b.tgOK {
 		return a.tgOK
+	}
+	if tgSort && a.tgOK && a.tg != b.tg {
+		return a.tg < b.tg
+	}
+	if tgSort && a.tgOK != b.tgOK {
+		return a.tgOK
+	}
+	if tgSort && a.tgOK && a.tg != b.tg {
+		return a.tg < b.tg
 	}
 	if a.loss != b.loss {
 		return a.loss < b.loss
@@ -303,6 +313,13 @@ func lessLatency(a, b foundMsg) bool {
 	return a.endpoint < b.endpoint
 }
 
+func (m foundMsg) tgStr() string {
+	if !m.tgOK {
+		return tgPartialStr(m.tgDCs)
+	}
+	return latencyStr(m.tg)
+}
+
 func (m foundMsg) sortPing() time.Duration {
 	if m.measured {
 		return m.tunPing
@@ -315,13 +332,6 @@ func (m foundMsg) lossStr() string {
 		return "-"
 	}
 	return fmt.Sprintf("%.0f%%", m.loss*100)
-}
-
-func (m foundMsg) tgStr() string {
-	if !m.tgOK {
-		return tgPartialStr(m.tgDCs)
-	}
-	return latencyStr(m.tg)
 }
 
 func (m scanModel) View() string {

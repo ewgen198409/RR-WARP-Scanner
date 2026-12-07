@@ -63,6 +63,9 @@ func runFindJunk(ctx context.Context, opts options, run protoRun, timeout time.D
 			break
 		}
 		if err != nil {
+			if opts.jsonOut {
+				continue
+			}
 			fmt.Fprintln(os.Stderr, errPal.fail(fmt.Sprintf("Attempt %d: %v", attempt, err)))
 			continue
 		}
@@ -79,7 +82,7 @@ func runFindJunk(ctx context.Context, opts options, run protoRun, timeout time.D
 			best = c
 		}
 		if c.meets(opts.threshold) {
-			return reportJunk(c, true)
+			return reportJunk(opts, c, true)
 		}
 	}
 
@@ -87,7 +90,7 @@ func runFindJunk(ctx context.Context, opts options, run protoRun, timeout time.D
 		fmt.Fprintln(os.Stderr, errPal.dim("Stopped before any junk set finished a scan - nothing to report."))
 		return nil
 	}
-	return reportJunk(best, false)
+	return reportJunk(opts, best, false)
 }
 
 func scoreJunk(ph phaseResult) junkCandidate {
@@ -101,7 +104,21 @@ func scoreJunk(ph phaseResult) junkCandidate {
 	return c
 }
 
-func reportJunk(c junkCandidate, complete bool) error {
+func reportJunk(opts options, c junkCandidate, complete bool) error {
+	if opts.jsonOut {
+		return emitJSON(foundJunk{
+			Complete: complete,
+			Junk: junkProfile{
+				JC:      c.jc,
+				JMin:    c.jmin,
+				JMax:    c.jmax,
+				I1:      i1OptionValue(c.i1),
+				Working: c.working,
+				Total:   c.total,
+				Label:   i1NoteFor(c.i1, c.i1Label),
+			},
+		})
+	}
 	fmt.Fprintln(os.Stderr)
 	note := i1NoteFor(c.i1, c.i1Label)
 	if complete {

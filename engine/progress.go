@@ -22,6 +22,7 @@ func newProgressWriter(path string) *progressWriter {
 		return nil
 	}
 	p := &progressWriter{path: path}
+	p.write("starting")
 	return p
 }
 
@@ -81,6 +82,18 @@ func (pe *progressEmitter) finish() {
 	pe.mu.Lock()
 	defer pe.mu.Unlock()
 	pe.pw.done()
+}
+
+// phase labels a multi-attempt run (auto-I1): the page shows the label as is,
+// so it can say which profile is being tried instead of a bare percentage.
+func (pe *progressEmitter) phase(label string, done, total int) {
+	if pe == nil {
+		return
+	}
+	pe.mu.Lock()
+	defer pe.mu.Unlock()
+	pe.label, pe.done, pe.total = label, done, total
+	pe.pw.set(label, done, total)
 }
 
 func (pe *progressEmitter) emit(msg tea.Msg) {

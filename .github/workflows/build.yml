@@ -1,0 +1,70 @@
+name: build packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64_cortex-a53, x86_64, mipsel_24kc]
+        format: [ipk, apk]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: engine/go.mod
+          cache-dependency-path: engine/go.sum
+
+      - name: Install UPX
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y upx-ucl
+
+      # apk-tools is not in the Ubuntu repos. The static Alpine binary is
+      # target-independent: it only packs the files staged by build.sh.
+      - name: Install apk-tools
+        run: |
+          curl -fsSLo /tmp/apk-tools.apk \
+            https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/apk-tools-static-2.14.13-r0.apk
+          mkdir -p /tmp/apk-static
+          tar -xzf /tmp/apk-tools.apk -C /tmp/apk-static sbin/apk.static
+          sudo install -m 755 /tmp/apk-static/sbin/apk.static /usr/local/bin/apk
+          apk --version
+
+      - name: Build ${{ matrix.target }} / ${{ matrix.format }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          TARGET="${{ matrix.target }}" bash ./build.sh "$VERSION" "${{ matrix.format }}"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: rrws-${{ matrix.target }}-${{ matrix.format }}
+          path: build/*.${{ matrix.format }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rrws-*
+          merge-multiple: true
+          path: build
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/*
+          generate_release_notes: true

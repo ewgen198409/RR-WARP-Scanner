@@ -8,12 +8,59 @@
 // .conf export and result deletion. Receives the view instance so it can read
 // the container and re-render through the same path as the live pollers.
 
+// A MASQUE "config" is usque's config.json, not a WireGuard .conf, and
+// AmneziaVPN cannot express a MASQUE tunnel at all. Build the action list from
+// the protocol actually scanned so a button never hands out a config of a
+// different type.
+function exportFormats() {
+	var proto = fmt.getConf().proto || 'awg';
+	var isMasque = String(proto).indexOf('masque') === 0;
+	var list = isMasque
+		? [['usque', 'Скачать usque JSON', 'application/json', 'json']]
+		: [['native', 'Скачать ' + fmt.confTitle(), 'text/plain', 'conf']];
+	list.push(['mihomo', 'Скачать mihomo YAML', 'text/yaml', 'yaml']);
+	list.push(['mihomo-json', 'Скачать mihomo JSON', 'application/json', 'json']);
+	if (!isMasque)
+		list.push(['amneziavpn', 'Скачать AmneziaVPN key', 'text/plain', 'vpn']);
+	return list;
+}
+
+// Parameters a SOCKS5 tunnel must use: the ones the scan actually tested.
+// A proxy built from current form values can fail on exactly the endpoint the
+// page just found working.
+function socksArgs(endpoint, port) {
+	var d = fmt.getConf() || {};
+	var proto = d.proto || 'awg';
+	var args = { endpoint: endpoint, port: port, proto: proto };
+	if (String(proto).indexOf('masque') === 0) {
+		args.masque_sni = d.masque_sni || '';
+	} else {
+		args.i1 = d.i1 || '';
+		args.jc = d.jc || 0;
+		args.jmin = d.jmin || 0;
+		args.jmax = d.jmax || 0;
+		args.mtu = d.mtu || 0;
+		args.dns = d.dns || '';
+		if (proto === 'awg31') {
+			args.awg31_padding = d.awg31_padding || '';
+			args.awg31_rekey_after = d.awg31_rekey_after || '';
+			args.awg31_rekey_timeout = d.awg31_rekey_timeout || '';
+			args.awg31_reject_after = d.awg31_reject_after || '';
+			args.awg31_keepalive_timeout = d.awg31_keepalive_timeout || '';
+			args.awg31_max_handshakes = d.awg31_max_handshakes || '';
+			args.awg31_disable_cookies = !!d.disable_cookies;
+			args.awg31_random_trailers = d.random_trailers !== false && d.random_trailers !== 0;
+		}
+	}
+	return args;
+}
+
 function renderResults(view, res) {
 	var box = view.resultsEl;
 	if (!box) return;
 	while (box.firstChild) box.removeChild(box.firstChild);
 
-	var list = (res && res.endpoints) || [];
+	var list = ((res && res.endpoints) || []).filter(function(r) { return r.probed !== false; });
 	var head = E('div', { style: 'display:flex;justify-content:space-between;align-items:center;margin:10px 0;gap:8px' });
 	var title = 'Найдено: ' + (res && res.working || 0) +
 		(res && res.tg_working ? ' (с Telegram: ' + res.tg_working + ')' : '') + '.';
@@ -58,22 +105,27 @@ function renderResults(view, res) {
 		// Both result actions live in one right-side group: the head is
 		// space-between, so bare children would spread across the whole row.
 		var actions = E('div', { style: 'display:flex;align-items:center;gap:8px' });
-		var dlBtn = E('button', { 'class': 'btn cbi-button' }, 'Скачать всё .txt');
-		dlBtn.addEventListener('click', function() {
-			// A blank line plus a numbered header between configs: glued
-			// back-to-back they read as one cut-off config in an editor.
-			// '#' comments are legal in wg-format files.
-			var txt = list.map(function(r, i) {
-				return '# ' + (i + 1) + ': ' + r.endpoint + '\n' + fmt.makeConf(r.endpoint);
-			}).join('\n\n');
-			var blob = new Blob([txt], { type: 'text/plain' });
-			var a = document.createElement('a');
-			a.href = URL.createObjectURL(blob);
-			a.download = 'rrws-configs.txt';
-			a.click();
-			setTimeout(function() { URL.revokeObjectURL(a.href); }, 2000);
-		});
-		actions.appendChild(dlBtn);
+		// The bulk file is a WireGuard-style .conf text. MASQUE endpoints use
+		// usque JSON instead, so offering it there would hand out a config of the
+		// wrong type; per-endpoint buttons still cover those results.
+		if (String(fmt.getConf().proto || '').indexOf('masque') !== 0) {
+			var dlBtn = E('button', { 'class': 'btn cbi-button' }, 'Скачать всё .txt');
+			dlBtn.addEventListener('click', function() {
+				// A blank line plus a numbered header between configs: glued
+				// back-to-back they read as one cut-off config in an editor.
+				// '#' comments are legal in wg-format files.
+				var txt = list.map(function(r, i) {
+					return '# ' + (i + 1) + ': ' + r.endpoint + '\n' + fmt.makeConf(r.endpoint);
+				}).join('\n\n');
+				var blob = new Blob([txt], { type: 'text/plain' });
+				var a = document.createElement('a');
+				a.href = URL.createObjectURL(blob);
+				a.download = 'rrws-configs.txt';
+				a.click();
+				setTimeout(function() { URL.revokeObjectURL(a.href); }, 2000);
+			});
+			actions.appendChild(dlBtn);
+		}
 
 		// Destructive, so one confirmation guards it: a misclick must not
 		// wipe a full-pool result worth 1.5MB of scanning time.
@@ -380,23 +432,56 @@ function renderResults(view, res) {
 			row.appendChild(info);
 
 			var actions = E('div', { 'class': 'rrws-card-actions', style: 'flex:0 0 auto' });
-			var cpBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', style: 'font-size:12px' }, 'Скопировать .conf');
-			cpBtn.addEventListener('click', function() { fmt.copyText(fmt.makeConf(r.endpoint), cpBtn); });
-			actions.appendChild(cpBtn);
-
-			// No margin-left here: the row is a flex container with a gap, so a
-			// per-button margin would double the spacing.
-			var showBtn = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px' }, 'Показать .conf');
-			showBtn.addEventListener('click', function() {
-				ui.showModal('AmneziaWG .conf — ' + r.endpoint, [
-					E('pre', { style: 'white-space:pre-wrap;word-break:break-all;max-height:420px;overflow:auto;font-size:12px' },
-						fmt.makeConf(r.endpoint)),
-					E('div', { 'class': 'right' }, E('button', {
-						'class': 'btn', click: ui.hideModal
-					}, 'Закрыть'))
-				]);
+			var formats = exportFormats();
+			formats.forEach(function(f, i) {
+				var btn = E('button', { 'class': 'btn cbi-button' + (i === 0 ? ' cbi-button-action' : ''),
+					style: 'font-size:12px' }, f[1]);
+				btn.addEventListener('click', function() {
+					btn.disabled = true;
+					fmt.renderConfig(r.endpoint, f[0]).then(function(text) {
+						var blob = new Blob([text], { type: f[2] });
+						var link = document.createElement('a');
+						link.href = URL.createObjectURL(blob);
+						link.download = 'rrws-' + r.endpoint.replace(/[^a-zA-Z0-9.-]/g, '_') + '.' + f[3];
+						link.click();
+						setTimeout(function() { URL.revokeObjectURL(link.href); }, 2000);
+					}).catch(function(e) {
+						ui.addNotification(null, E('p', {}, String(e.message || e)), 'error');
+					}).then(function() { btn.disabled = false; }, function() { btn.disabled = false; });
+				});
+				actions.appendChild(btn);
 			});
-			actions.appendChild(showBtn);
+			var masqueResult = String(fmt.getConf().proto || '').indexOf('masque') === 0;
+			var copyBtn = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px' },
+				masqueResult ? 'Скопировать JSON' : 'Скопировать .conf');
+			copyBtn.addEventListener('click', function() {
+				fmt.renderConfig(r.endpoint, masqueResult ? 'usque' : 'native').then(function(text) {
+					fmt.copyText(text, copyBtn);
+				}).catch(function(e) {
+					ui.addNotification(null, E('p', {}, String(e.message || e)), 'error');
+				});
+			});
+			actions.appendChild(copyBtn);
+			var socksBtn = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px' }, 'SOCKS5');
+			socksBtn.addEventListener('click', function() {
+				var port = parseInt(window.prompt('Локальный порт SOCKS5', '1080') || '1080', 10);
+				if (!(port >= 1 && port <= 65535)) return;
+				rrwsRpc.callStartSocks(socksArgs(r.endpoint, port))
+					.then(function(res) {
+						if (res && res.error) throw new Error(res.error);
+						ui.addNotification(null, E('p', {}, 'SOCKS5 запущен: socks5h://127.0.0.1:' + port), 'info');
+					}).catch(function(e) {
+						ui.addNotification(null, E('p', {}, String(e.message || e)), 'error');
+					});
+			});
+			actions.appendChild(socksBtn);
+			var stopSocksBtn = E('button', { 'class': 'btn cbi-button cbi-button-reset', style: 'font-size:12px' }, 'Остановить SOCKS');
+			stopSocksBtn.addEventListener('click', function() {
+				rrwsRpc.callStopSocks().then(function() {
+					ui.addNotification(null, E('p', {}, 'SOCKS5 остановлен'), 'info');
+				});
+			});
+			actions.appendChild(stopSocksBtn);
 			row.appendChild(actions);
 
 			cardsBox.appendChild(row);

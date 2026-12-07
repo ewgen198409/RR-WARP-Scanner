@@ -7,12 +7,11 @@
 'require view.rrws.css as rrwsCss';
 'require view.rrws.results as resultsView';
 
-// RR WARP Scanner - LuCI front end for the /usr/bin/rrws engine. The page is
+// OpenWRT WARP SCANNER - LuCI front end for the /usr/bin/rrws engine. The page is
 // split into sibling modules: rpc (transport), format (conf, badges, colours),
 // widgets (checklists), css (page styles), results (result panel).
 
 var callAccountStatus = rrwsRpc.callAccountStatus;
-var callDeviceCheck   = rrwsRpc.callDeviceCheck;
 var callConfBase      = rrwsRpc.callConfBase;
 var callVersion       = rrwsRpc.callVersion;
 var callGetSettings   = rrwsRpc.callGetSettings;
@@ -28,6 +27,14 @@ var callRenewAccount  = rrwsRpc.callRenewAccount;
 var callDeleteAccount = rrwsRpc.callDeleteAccount;
 var callRegisterLog   = rrwsRpc.callRegisterLog;
 var callApplyBest     = rrwsRpc.callApplyBest;
+var callFindJunk      = rrwsRpc.callFindJunk;
+var callFindSNI       = rrwsRpc.callFindSNI;
+var callStartSocks    = rrwsRpc.callStartSocks;
+var callStopSocks     = rrwsRpc.callStopSocks;
+var callStopTool      = rrwsRpc.callStopTool;
+var callToolStatus    = rrwsRpc.callToolStatus;
+var callToolResult    = rrwsRpc.callToolResult;
+var callRenderConfig  = rrwsRpc.callRenderConfig;
 
 var mkCheckList     = wdg.mkCheckList;
 var checkListValues = wdg.checkListValues;
@@ -45,7 +52,6 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			callAccountStatus(),
-			callDeviceCheck(),
 			callConfBase(),
 			callVersion(),
 			callGetSettings(),
@@ -55,17 +61,16 @@ return view.extend({
 
 	render: function(data) {
 		var acct = data[0] || {};
-		var dev = data[1] || {};
-		var cs = data[3] || {};
 		var self = this;
 
 		rrwsCss.injectPageCss();
 
-		fmt.setConf(data[2] || {});
+		fmt.setConf(data[1] || {});
+		var cs = data[2] || {};
 		versionText = cs.version || '?';
 
-		var s = data[4] || {};
-		var res0 = data[5] || {};
+		var s = data[3] || {};
+		var res0 = data[4] || {};
 
 		var wrap = E('div', { 'class': 'cbi-map' });
 
@@ -82,7 +87,7 @@ return view.extend({
 				: 'background:#b91c1c;color:#fff;padding:2px 8px;border-radius:3px;font-weight:600'
 		}, acct.registered ? 'ЗАРЕГИСТРИРОВАН' : 'НЕ ЗАРЕГИСТРИРОВАН');
 
-		headerEl.appendChild(E('h2', {}, 'RR WARP Scanner'));
+		headerEl.appendChild(E('h2', {}, 'OpenWRT WARP SCANNER'));
 		var descr = E('div', { 'class': 'cbi-map-descr' },
 			'Поиск рабочих Cloudflare WARP-эндпоинтов через userspace-движок AmneziaWG. Версия: ');
 		descr.appendChild(appVerEl);
@@ -98,64 +103,9 @@ return view.extend({
 		headerEl.appendChild(statusRow);
 		wrap.appendChild(headerEl);
 
-		// --- account block and the vendor banner, side by side -------------
+		// --- account ------------------------------------------------------
 		var headerRow = E('div', { style: 'display:flex;align-items:stretch;gap:14px;margin-bottom:14px;flex-wrap:wrap' });
 		wrap.appendChild(headerRow);
-
-		var deviceBanner = E('a', {
-			'class': 'cbi-section',
-			href: 'https://routerich.ru/qr',
-			target: '_blank',
-			rel: 'noopener',
-			style: 'display:none;text-decoration:none;cursor:pointer;outline:none;border:1px solid #d9534f;border-radius:4px;padding:10px 12px;box-sizing:border-box;align-items:center;gap:6px'
-		});
-		deviceBanner.appendChild(E('img', {
-			src: L.resource('rrws/logo.png'),
-			style: 'width:40px;height:40px;object-fit:contain;flex-shrink:0'
-		}));
-		deviceBanner.appendChild(E('span', { style: 'color:#4a9eff;font-weight:600' }, 'Информация'));
-
-		// Wide screens: a narrow column tile to the left of the account block.
-		// Phones: full width, so it does not float alone above it.
-		var narrow = function() {
-			return (window.innerWidth || document.documentElement.clientWidth) < 700;
-		};
-		var layoutBanner = function() {
-			if (!narrow()) {
-				deviceBanner.style.flexDirection = 'column';
-				deviceBanner.style.justifyContent = 'center';
-				deviceBanner.style.flex = '0 0 132px';
-				deviceBanner.style.width = '';
-			} else {
-				deviceBanner.style.flexDirection = 'row';
-				deviceBanner.style.justifyContent = 'center';
-				deviceBanner.style.flex = '1 1 100%';
-				deviceBanner.style.width = '100%';
-			}
-		};
-		headerRow.appendChild(deviceBanner);
-		layoutBanner();
-		var wasNarrow = narrow();
-		window.addEventListener('resize', function() {
-			var n = narrow();
-			if (n !== wasNarrow) { wasNarrow = n; layoutBanner(); }
-		});
-
-		// The banner is for foreign hardware: show it unless the check positively
-		// says "ours". A failed call must not hide the banner - the routers it
-		// exists for are exactly the ones where the call is most likely to fail.
-		if (dev && dev.authorized !== true) {
-			deviceBanner.style.display = 'flex';
-			if (window.console) {
-				console.log('[rrws] foreign device: signals=' +
-					JSON.stringify(dev.signals || {}) +
-					' board=' + JSON.stringify(dev.board_name || '') +
-					' distrib=' + JSON.stringify(dev.distrib_id || '') +
-					' macs=' + JSON.stringify(dev.macs || {}));
-			}
-		}
-
-		// --- account ------------------------------------------------------
 		headerRow.appendChild(this.renderAccount(acct));
 
 		// --- scan ---------------------------------------------------------
@@ -255,9 +205,9 @@ return view.extend({
 		this.regStatusEl = regStatus;
 
 		// Registration takes up to three minutes and walks a chain: direct API,
-		// then a relay, then a WARP tunnel with awg and wg attempts. Without this
-		// pane the user watched a seconds counter and, on failure, got nothing but
-		// "did not finish" - no way to tell a blocked API from a dead tunnel.
+		// then a relay, then an AmneziaWG tunnel. Without this pane the user
+		// watched a seconds counter and, on failure, got nothing but "did not
+		// finish" - no way to tell a blocked API from a dead tunnel.
 		var regLogWrap = E('div', { style: 'margin-top:8px;display:none' });
 		var regLogHead = E('div', { style: 'font-size:12px;color:var(--text-color-medium, #888);margin-bottom:4px' },
 			'Ход регистрации:');
@@ -425,13 +375,30 @@ return view.extend({
 		sec.appendChild(f('Потоков', num('jobs', s.jobs, 1, 64, 70, 'параллельных туннелей, 1–64')));
 
 		var protoSel = E('select', { name: 'proto' });
-		[['awg', 'AmneziaWG (обфусцированный, рекомендуется)'],
-		 ['wg', 'WireGuard (чистый, часто режется DPI)']].forEach(function(o) {
+		[['awg', 'AmneziaWG (обфусцированный)'],
+		 ['awg31', 'AmneziaWG 3.1 (расширенная обфускация)'],
+		 ['wg', 'WireGuard (чистый, часто режется DPI)'],
+		 ['masque', 'MASQUE H3'],
+		 ['masque-h2', 'MASQUE H2']].forEach(function(o) {
 			var opt = E('option', { value: o[0] }, o[1]);
 			if (s.proto === o[0]) opt.selected = true;
 			protoSel.appendChild(opt);
 		});
 		sec.appendChild(f('Протокол', protoSel));
+		var masqueSel = E('select', { name: 'masque_proto' });
+		[['masque', 'MASQUE H3'], ['masque-h2', 'MASQUE H2']].forEach(function(o) {
+			var opt = E('option', { value: o[0] }, o[1]);
+			opt.selected = (s.masque_proto || 'masque') === o[0];
+			masqueSel.appendChild(opt);
+		});
+		// These fields belong to find-sni and to usque exports, not to the
+		// protocol of the current scan. Disabling them for an AWG scan made the
+		// "Найти MASQUE SNI" button unusable without switching protocols first.
+		sec.appendChild(f('Транспорт MASQUE (поиск SNI)', masqueSel));
+		sec.appendChild(f('MASQUE SNI', E('input', { type: 'text', name: 'masque_sni', value: s.masque_sni || '' })));
+		sec.appendChild(f('Попытки MASQUE', num('masque_attempts', s.masque_attempts || 3, 1, 20, 70)));
+		sec.appendChild(f('Целевой адрес / CIDR (опционально)',
+			E('input', { type: 'text', name: 'custom_target', value: s.custom_target || '', placeholder: 'IP или CIDR, через запятую' })));
 
 		var tgChk = E('input', { type: 'checkbox', name: 'tg' });
 		if (s.tg) tgChk.checked = true;
@@ -464,6 +431,12 @@ return view.extend({
 		var tpCountRow = num('tun_ping_count', s.tun_ping_count == null ? 10 : s.tun_ping_count,
 			5, 60, 70, 'echoes в серии, 5–60: больше ловит поздние обрывы, но дольше');
 		sec.appendChild(f('Эхо-пакетов (TUN PING)', tpCountRow));
+		sec.appendChild(f('Цель пинга внутри туннеля', E('input', {
+			type: 'text', name: 'ping_target', value: s.ping_target || '', placeholder: 'IP или hostname'
+		})));
+		var autoI1 = E('input', { type: 'checkbox', name: 'auto_i1' });
+		autoI1.checked = !!s.auto_i1;
+		sec.appendChild(f('', chkLabel(autoI1, ' Автоматически перебрать встроенные I1-профили при скане')));
 
 		// Keep the two switches honest with each other: the count is meaningless
 		// without the probe, and the filter without the probe has nothing to
@@ -548,7 +521,61 @@ return view.extend({
 			E('input', { type: 'text', name: 'i1_sni', style: 'width:280px;max-width:100%', value: s.i1_sni || '' })));
 		advBody.appendChild(f('Свой I1',
 			E('input', { type: 'text', name: 'i1', style: 'width:380px;max-width:100%', value: s.i1 || '', placeholder: '(по умолчанию — встроенный)' })));
+		var awg31Fields = [
+			['padding', 'ContentPaddingAddition', '--padding'],
+			['rekey_after', 'RekeyAfterTime', '--rekey-after'],
+			['rekey_timeout', 'RekeyTimeout', '--rekey-timeout'],
+			['reject_after', 'RejectAfterTime', '--reject-after'],
+			['keepalive_timeout', 'KeepaliveTimeout', '--keepalive-timeout'],
+			['max_handshakes', 'MaxHandshakeAttempts', '--max-handshakes']
+		];
+		var awg31Box = E('div', {});
+		awg31Box.appendChild(E('h4', {}, 'Параметры AmneziaWG 3.1'));
+		awg31Fields.forEach(function(p) {
+			awg31Box.appendChild(f(p[1], E('input', {
+				type: 'text', name: 'awg31_' + p[0],
+				value: s['awg31_' + p[0]] || '',
+				placeholder: 'по умолчанию движка'
+			})));
+		});
+		var disableCookiesChk = E('input', { type: 'checkbox', name: 'awg31_disable_cookies' });
+		disableCookiesChk.checked = !!s.awg31_disable_cookies;
+		awg31Box.appendChild(f('', chkLabel(disableCookiesChk, ' Отключить cookie-ответы')));
+		var randomTrailersChk = E('input', { type: 'checkbox', name: 'awg31_random_trailers' });
+		randomTrailersChk.checked = s.awg31_random_trailers == null ? true : !!s.awg31_random_trailers;
+		awg31Box.appendChild(f('', chkLabel(randomTrailersChk, ' Случайные trailers')));
+		var updateAwg31 = function() {
+			var on = protoSel.value === 'awg31';
+			awg31Box.style.display = on ? '' : 'none';
+			randomTrailersChk.disabled = !on;
+			disableCookiesChk.disabled = !on;
+		};
+		protoSel.addEventListener('change', updateAwg31);
+		updateAwg31();
+		advBody.appendChild(awg31Box);
+		var syncAWGFields = function() {
+			var on = protoSel.value === 'awg' || protoSel.value === 'awg31';
+			junkRow.style.opacity = on ? '1' : '.5';
+			junkRow.querySelectorAll('input').forEach(function(input) { input.disabled = !on; });
+			i1Sel.disabled = !on;
+			var i1Input = sec.querySelector('[name="i1"]');
+			var i1SniInput = sec.querySelector('[name="i1_sni"]');
+			var autoI1Input = sec.querySelector('[name="auto_i1"]');
+			if (i1Input) i1Input.disabled = !on;
+			if (i1SniInput) i1SniInput.disabled = !on;
+			if (autoI1Input) autoI1Input.disabled = !on;
+			awg31Box.style.display = protoSel.value === 'awg31' ? '' : 'none';
+		};
+		protoSel.addEventListener('change', syncAWGFields);
+		syncAWGFields();
 		advBody.appendChild(f('Только порт', num('port', s.port, 0, 65535, 90, '0 — искать автоматически; иначе 1–65535')));
+		var sweepSel = E('select', { name: 'sweep_ports' });
+		[['', 'Без перебора портов'], ['open', 'Все доступные порты'], ['all', 'Все известные порты (медленно)']].forEach(function(o) {
+			var opt = E('option', { value: o[0] }, o[1]);
+			opt.selected = (s.sweep_ports || '') === o[0];
+			sweepSel.appendChild(opt);
+		});
+		advBody.appendChild(f('Перебор портов', sweepSel));
 
 		var fullChk = E('input', { type: 'checkbox', name: 'full' });
 		if (s.full) fullChk.checked = true;
@@ -576,6 +603,17 @@ return view.extend({
 		var spTopRow = num('speed_top', s.speed_top == null ? 5 : s.speed_top, 1, 40, 70,
 			'эндпоинтов из начала списка, 1–40');
 		spSection.appendChild(f('Эндпоинтов', spTopRow));
+		spSection.appendChild(f('MTU', num('mtu', s.mtu || 0, 576, 9000, 80, '0 — значение по умолчанию')));
+		spSection.appendChild(f('DNS (через запятую)', E('input', {
+			type: 'text', name: 'dns', value: s.dns || '', placeholder: 'по умолчанию Cloudflare'
+		})));
+		var bestBySel = E('select', { name: 'best_by' });
+		[['ping', 'Пинг'], ['speed', 'Скорость']].forEach(function(o) {
+			var opt = E('option', { value: o[0] }, o[1]);
+			opt.selected = (s.best_by || 'ping') === o[0];
+			bestBySel.appendChild(opt);
+		});
+		spSection.appendChild(f('Выбирать лучший по', bestBySel));
 
 		// Dimming alone was not enough: the field stayed editable and the value
 		// was still saved, so the setting looked active after switching the run
@@ -623,6 +661,40 @@ return view.extend({
 		var btnRow = E('div', { style: 'margin:14px 0' });
 		btnRow.appendChild(startBtn);
 		btnRow.appendChild(stopBtn);
+		var junkBtn = E('button', { 'class': 'btn cbi-button', style: 'margin-left:8px' }, 'Найти AWG-параметры');
+		junkBtn.addEventListener('click', function() {
+			self.collectAndSave().then(function() {
+				callFindJunk().then(function(r) {
+					if (r && r.error) ui.addNotification(null, E('p', {}, r.error), 'error');
+					else self.pollTool('find-junk');
+				});
+			});
+		});
+		btnRow.appendChild(junkBtn);
+		var sniBtn = E('button', { 'class': 'btn cbi-button', style: 'margin-left:8px' }, 'Найти MASQUE SNI');
+		sniBtn.addEventListener('click', function() {
+			self.collectAndSave().then(function() {
+				callFindSNI().then(function(r) {
+					if (r && r.error) ui.addNotification(null, E('p', {}, r.error), 'error');
+					else self.pollTool('find-sni');
+				});
+			});
+		});
+		btnRow.appendChild(sniBtn);
+		var syncToolButtons = function() {
+			var p = protoSel.value || '';
+			junkBtn.disabled = !(p === 'awg' || p === 'awg31');
+			sniBtn.disabled = p.indexOf('masque') !== 0;
+		};
+		protoSel.addEventListener('change', syncToolButtons);
+		syncToolButtons();
+		var stopToolBtn = E('button', { 'class': 'btn cbi-button cbi-button-reset', style: 'margin-left:8px' }, 'Остановить подбор');
+		stopToolBtn.disabled = true;
+		stopToolBtn.addEventListener('click', function() {
+			callStopTool().then(function() { stopToolBtn.disabled = true; });
+		});
+		btnRow.appendChild(stopToolBtn);
+		this.stopToolBtn = stopToolBtn;
 		sec.appendChild(btnRow);
 
 		// --- progress -----------------------------------------------------
@@ -636,6 +708,8 @@ return view.extend({
 		this.barInner = barInner;
 		this.statusEl = statusLine;
 		this.startBtn = startBtn;
+		this.findJunkBtn = junkBtn;
+		this.findSniBtn = sniBtn;
 		this.stopBtn = stopBtn;
 
 		// --- results ------------------------------------------------------
@@ -658,6 +732,63 @@ return view.extend({
 		return sec;
 	},
 
+	pollTool: function(kind) {
+		var self = this;
+		if (this.stopToolBtn) this.stopToolBtn.disabled = false;
+		// setsid has not written the pidfile yet when the first tick lands, so a
+		// fresh tool can look "not running" and be mistaken for a finished one.
+		var sawRunning = false;
+		var startedAt = Date.now();
+		var GRACE_MS = 15000;
+		var tick = function() {
+			return callToolStatus().then(function(st) {
+				if (st && st.running) {
+					sawRunning = true;
+					return;
+				}
+				if (!sawRunning && (Date.now() - startedAt) <= GRACE_MS) return;
+				L.Poll.remove(tick);
+				if (self.stopToolBtn) self.stopToolBtn.disabled = true;
+				callToolResult().then(function(r) {
+					var data = r && r.result;
+					if (data && data.error) ui.addNotification(null, E('p', {}, data.error), 'error');
+					else if (data && kind === 'find-junk' && data.junk)
+						(function() {
+							var root = document.querySelector('.cbi-map');
+							var junk = data.junk;
+							[['jc', junk.jc], ['jmin', junk.jmin], ['jmax', junk.jmax], ['i1', junk.i1 || '']].forEach(function(p) {
+								var input = root && root.querySelector('[name="' + p[0] + '"]');
+								if (input) input.value = p[1];
+							});
+							callSaveSettings({ jc: junk.jc, jmin: junk.jmin, jmax: junk.jmax, i1: junk.i1 || '' });
+							ui.addNotification(null, E('p', {}, 'Найдены AWG-параметры: Jc=' + junk.jc + ', Jmin=' +
+								junk.jmin + ', Jmax=' + junk.jmax + '. Они сохранены.'), 'info');
+						})();
+					else if (data && kind === 'find-sni' && data.sni)
+						(function() {
+							var root = document.querySelector('.cbi-map');
+							var sniInput = root && root.querySelector('[name="masque_sni"]');
+							var protoInput = root && root.querySelector('[name="masque_proto"]');
+							if (sniInput) sniInput.value = data.sni.sni || '';
+							if (protoInput) protoInput.value = data.sni.protocol || 'masque';
+							callSaveSettings({ masque_sni: data.sni.sni || '', masque_proto: data.sni.protocol || 'masque' });
+							ui.addNotification(null, E('p', {}, 'MASQUE SNI: ' + data.sni.sni + ' (' +
+								data.sni.protocol + '). Параметр сохранён.'), 'info');
+						})();
+					// A crashed engine leaves no JSON at all. Show the tail of the
+					// log as an error instead of silently ending the poll.
+					if (!data && r && r.log && r.log.trim()) {
+						var tail = r.log.slice(-2000);
+						ui.addNotification(null, E('pre', { style: 'max-height:240px;overflow:auto' }, tail), 'error');
+					} else if (r && r.log) {
+						ui.addNotification(null, E('pre', { style: 'max-height:240px;overflow:auto' }, r.log), 'info');
+					}
+				});
+			});
+		};
+		L.Poll.add(tick, 2);
+	},
+
 	// Read the form, persist it, and keep the exclusion checkboxes in sync.
 	collectAndSave: function() {
 		var self = this;
@@ -678,6 +809,24 @@ return view.extend({
 			jmin: parseInt(g('jmin'), 10) || 0,
 			jmax: parseInt(g('jmax'), 10) || 0,
 			proto: g('proto') || 'awg',
+			masque_proto: (g('proto') || '').indexOf('masque') === 0 ? g('proto') : (g('masque_proto') || 'masque'),
+			masque_sni: g('masque_sni') || '',
+			masque_attempts: parseInt(g('masque_attempts'), 10) || 3,
+			custom_target: g('custom_target') || '',
+			auto_i1: c('auto_i1'),
+			awg31_disable_cookies: c('awg31_disable_cookies'),
+			awg31_random_trailers: c('awg31_random_trailers'),
+			mtu: parseInt(g('mtu'), 10) || 0,
+			dns: g('dns') || '',
+			best_by: g('best_by') || 'ping',
+			sweep_ports: g('sweep_ports') || '',
+			ping_target: g('ping_target') || '',
+			awg31_padding: g('awg31_padding') || '',
+			awg31_rekey_after: g('awg31_rekey_after') || '',
+			awg31_rekey_timeout: g('awg31_rekey_timeout') || '',
+			awg31_reject_after: g('awg31_reject_after') || '',
+			awg31_keepalive_timeout: g('awg31_keepalive_timeout') || '',
+			awg31_max_handshakes: g('awg31_max_handshakes') || '',
 			gen_i1: g('gen_i1') || '',
 			i1: g('i1') || '',
 			i1_sni: g('i1_sni') || '',
@@ -724,9 +873,21 @@ return view.extend({
 				self.setAccountActionsEnabled(false);
 				self.pollScan();
 			} else if (st && st.phase === 'done') {
-				callScanResult().then(function(r) { self.renderResults(r); });
+				self.refreshConf().then(function() {
+					callScanResult().then(function(r) { self.renderResults(r); });
+				});
 			}
 		});
+	},
+
+	// The .conf builder keeps its account data in a module global. A scan can
+	// finish long after the page loaded, with a different protocol and freshly
+	// generated I1/junk parameters, so refresh it before rendering the result:
+	// otherwise "Скачать .conf" describes the previous run.
+	refreshConf: function() {
+		return callConfBase().then(function(c) {
+			if (c) fmt.setConf(c);
+		}, function() {});
 	},
 
 	pollScan: function() {
@@ -751,7 +912,9 @@ return view.extend({
 				L.Poll.remove(tick);
 				if (self.startBtn) self.startBtn.disabled = false;
 				if (self.stopBtn) self.stopBtn.disabled = true;
-				callScanResult().then(function(r) { self.renderResults(r); });
+				self.refreshConf().then(function() {
+					callScanResult().then(function(r) { self.renderResults(r); });
+				});
 			}, function() { /* a failed round is retried on the next one */ });
 		};
 		this.scanPollFn = tick;

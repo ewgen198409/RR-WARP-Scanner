@@ -8,12 +8,11 @@
 import { popen, readfile, writefile, stat, unlink, mkdir } from 'fs';
 
 const BIN = '/usr/bin/rrws';
-// The registration ladder: standard, then zeroblock, then opera-proxy.
+// The registration ladder: standard, then zeroblock.
 const LADDER = '/usr/bin/rrws-register.sh';
-// Recorded so a failure report can state what the package was built for;
-// the binary is aarch64, while the package itself is marked 'all' because
-// it is mostly scripts - which is exactly how it lands on wrong hardware.
-const ENGINE_ARCH = 'aarch64_cortex-a53 (mediatek/filogic, Cortex-A53)';
+// Written by build.sh (one package per architecture) and used in failure
+// reports when an engine binary lands on the wrong hardware.
+const ENGINE_ARCH_FILE = '/etc/rrws-build-arch';
 const BIN_DIR_UCODE = '/usr/share/rpcd/ucode/luci.rrws';
 const ACCOUNT = '/etc/rrws-account.json';
 const SETTINGS = '/etc/rrws-settings.json';
@@ -26,14 +25,14 @@ const PIDFILE = RUNDIR + '/pid';
 const LOG = RUNDIR + '/scan.log';
 const RPC_LOG = '/tmp/rrws.rpc.log';
 const SCAN_ID = RUNDIR + '/scanid';
+const TOOL_PID = RUNDIR + '/tool.pid';
+const TOOL_RESULT = RUNDIR + '/tool-result.json';
+const TOOL_LOG = RUNDIR + '/tool.log';
+const SOCKS_PID = RUNDIR + '/socks.pid';
+const CONFIG_OUT = RUNDIR + '/config.out';
+const CONFIG_ERR = RUNDIR + '/config.err';
 const REG_LOG = RUNDIR + '/register.log';
 const REG_MARK = RUNDIR + '/registering';
-
-// RouteRich hardware OUI, checked by device_check below. Every const lives at
-// the top of the file: this ucode build mis-resolves a const declared between
-// functions, which surfaced as "left-hand side is not a function" from two
-// unrelated methods (same class of bug as the missing global join()/map()).
-const RRWS_OUI = '24:0f:5e';
 
 // The engine decides its own protocol default (see engine/warp.go: on this
 // network plain WireGuard tunnels come up and pass no data). Declared here, above
@@ -103,6 +102,17 @@ const DEFAULTS = {
 	jobs: 64,
 	sample: 25,
 	proto: 'awg',
+	awg31_padding: '',
+	awg31_rekey_after: '',
+	awg31_rekey_timeout: '',
+	awg31_reject_after: '',
+	awg31_keepalive_timeout: '',
+	awg31_max_handshakes: '',
+	auto_i1: 1, masque_sni: '', masque_attempts: 3,
+	masque_proto: 'masque',
+	awg31_disable_cookies: 0, awg31_random_trailers: 1,
+	mtu: 0, dns: '', best_by: 'ping', sweep_ports: '',
+	ping_target: '', custom_target: '',
 	tg: 1,
 	// Off by default: -tg already puts Telegram-capable endpoints first, and
 	// hiding the rest is a deliberate narrowing, not a sensible default.
@@ -140,6 +150,10 @@ function trim_or(v, dflt) {
 
 function read_file(p) {
 	try { return readfile(p); } catch (e) { return null; }
+}
+
+function engine_arch() {
+	return trim_or(read_file(ENGINE_ARCH_FILE), 'unknown (see package Architecture)');
 }
 
 function file_exists(p) {
@@ -198,7 +212,7 @@ function log_env(reason) {
 	syslog('FAILURE: ' + reason);
 	syslog('  router arch: ' + command("sed -n \"s/^DISTRIB_ARCH='\\(.*\\)'/\\1/p\" /etc/openwrt_release 2>/dev/null") +
 		' / ' + command('opkg print-architecture 2>/dev/null | tail -1'));
-	syslog('  package built for: ' + ENGINE_ARCH);
+	syslog('  package built for: ' + engine_arch());
 	syslog('  engine ' + BIN + ': ' + (file_exists(BIN) ? 'present' : 'MISSING'));
 	if (file_exists(BIN)) {
 		syslog('  engine version -> ' + command(BIN + ' version 2>&1 | head -1'));
@@ -273,115 +287,8 @@ function account_status() {
 	};
 }
 
-// Is this a RouteRich router? Three independent signals, any one is enough,
-// because each can fail on its own: the MAC OUI 24:0F:5E on a physical
-// interface, DISTRIB_ID=RouteRich, or "routerich" in board_name. Informational
-// only - it never blocks the page.
-
-// One hex digit, or -1 when the character is not hex.
-function hex_digit(ch) {
-	const v = ord(ch);
-	if (v >= ord('0') && v <= ord('9')) return v - ord('0');
-	const lv = ord(lc(ch));
-	if (lv >= ord('a') && lv <= ord('f')) return lv - ord('a') + 10;
-	return -1;
-}
-
-// Locally-administered address: bit 1 of the first octet is set. Such a device
-// is virtual and carries no vendor information.
-function is_local_admin(mac) {
-	if (length(mac) != 17) return false;
-	const hi = hex_digit(substr(mac, 0, 1));
-	const lo = hex_digit(substr(mac, 1, 1));
-	if (hi < 0 || lo < 0) return false;
-	return ((hi * 16 + lo) & 2) != 0;
-}
-
-function device_check() {
-	const RRWS_OUI = '24:0f:5e';
-	const macs = {};
-	let ouiMatch = false;
-
-	// Enumerate what is actually there instead of guessing interface names.
-	let ifaces = [];
-	try {
-		const listing = command('ls /sys/class/net 2>/dev/null');
-		if (length(listing)) ifaces = split(trim(listing), '\n');
-	} catch (e) {}
-
-	for (let i = 0; i < length(ifaces); i++) {
-		const name = trim(ifaces[i]);
-		if (!length(name)) continue;
-		const mac = trim(read_file('/sys/class/net/' + name + '/address') ?? '');
-		// Tunnel interfaces report all-zero addresses, some only four bytes long
-		// ("00:00:00:00" on gre0/sit0), so check the length, not a zero literal.
-		if (length(mac) != 17 || mac == '00:00:00:00:00:00') continue;
-		if (is_local_admin(mac)) continue;
-		macs[name] = mac;
-		if (substr(mac, 0, 8) == RRWS_OUI) ouiMatch = true;
-	}
-
-	let distribId = '';
-	let distribDesc = '';
-	try {
-		const rel = read_file('/etc/openwrt_release') ?? '';
-		const lines = split(rel, '\n');
-		for (let i = 0; i < length(lines); i++) {
-			let m = match(lines[i], /^DISTRIB_ID='?([^']+)'?/);
-			if (m) distribId = trim(m[1]);
-			m = match(lines[i], /^DISTRIB_DESCRIPTION='?([^']+)'?/);
-			if (m) distribDesc = trim(m[1]);
-		}
-	} catch (e) {}
-
-	let boardName = '';
-	try { boardName = trim(read_file('/tmp/sysinfo/board_name') ?? ''); } catch (e) {}
-
-	// lc(), not lower(): this ucode build has no lower() - calling it throws.
-	const idMatch = length(distribId) && lc(distribId) == 'routerich';
-	const boardMatch = length(boardName) && index(lc(boardName), 'routerich') >= 0;
-	const authorized = ouiMatch || idMatch || boardMatch;
-
-	return {
-		authorized,
-		signals: {
-			oui: ouiMatch,
-			distrib_id: idMatch,
-			board_name: boardMatch,
-		},
-		// Which interfaces were examined, so a foreign-router report shows
-		// whether the OUI check had anything to look at.
-		interfaces: ifaces,
-		macs,
-		oui: '24:0F:5E',
-		board_name: boardName,
-		distrib_id: distribId,
-		distrib_description: distribDesc,
-	};
-}
-
 function uci_get(sel) {
 	return command('uci -q get ' + sel);
-}
-
-// Values the UI needs to build a client .conf for a found endpoint. The engine's
-function conf_base() {
-	const a = account_status();
-	const I1_DEFAULT = '<r 2><b 0x858000010001000000000669636c6f756403636f6d0000010001c00c000100010000105a00044d583737>';
-	return {
-		registered: a.registered,
-		address: (a.address ? a.address + '/32' : (uci_get('network.warp.addresses') || '172.16.0.2/32')),
-		private_key: a.private_key || uci_get('network.warp.private_key'),
-		peer_public_key: a.peer_public_key || uci_get('network.warp_peer.public_key') || 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=',
-		jc: uci_get('network.warp.awg_jc') || '6',
-		jmin: uci_get('network.warp.awg_jmin') || '10',
-		jmax: uci_get('network.warp.awg_jmax') || '50',
-		i1: uci_get('network.warp.awg_i1') || I1_DEFAULT,
-		dns: '1.1.1.1, 1.0.0.1',
-		mtu: uci_get('network.warp.mtu') || '1280',
-		keepalive: uci_get('network.warp_peer.persistent_keepalive') || '25',
-		allowed_ips: uci_get('network.warp_peer.allowed_ips') || '0.0.0.0/0',
-	};
 }
 
 // --------------------------------------------------------------- settings ---
@@ -445,8 +352,13 @@ function get_settings() {
 	const keys = ['hosts', 'timeout', 'jobs', 'sample', 'proto', 'tg', 'tg_only',
 		'tun_ping', 'tun_ping_count',
 		'stable_only', 'port', 'jc', 'jmin', 'jmax', 'gen_i1', 'i1', 'i1_sni',
-		'full', 'ipv6', 'speed', 'speed_top', 'exclude', 'exclude_nodes', 'include_nodes',
-		'include_countries', 'exclude_countries'];
+		'full', 'ipv6', 'speed', 'speed_top', 'awg31_padding', 'awg31_rekey_after',
+		'awg31_rekey_timeout', 'awg31_reject_after', 'awg31_keepalive_timeout',
+	'awg31_max_handshakes', 'auto_i1', 'masque_sni', 'masque_attempts',
+	'mtu', 'dns', 'best_by', 'sweep_ports', 'ping_target', 'custom_target',
+	'exclude', 'exclude_nodes', 'include_nodes',
+		'include_countries', 'exclude_countries', 'masque_proto', 'awg31_disable_cookies',
+		'awg31_random_trailers'];
 	for (let i = 0; i < length(keys); i++) {
 		const k = keys[i];
 		out[k] = (s[k] != null) ? s[k] : DEFAULTS[k];
@@ -455,6 +367,78 @@ function get_settings() {
 	// Node/country pick-list for the UI. The engine learns the colo (IATA) from
 	out.nodes = known_nodes();
 	return out;
+}
+
+// The engine records the exact I1/junk/AWG31 values used by the run in its
+// result JSON. Prefer them over the form values: with -gen-i1 and randomised
+// Jc/Jmin/Jmax the form only says what was asked for, not what was tested.
+function result_conf() {
+	const files = [RESULT, RESULT_SAVED];
+	for (let i = 0; i < length(files); i++) {
+		const d = read_json_file(files[i]);
+		if (d && type(d.conf) == 'object' && d.conf != null) {
+			const c = d.conf;
+			const keys = ['disable_cookies', 'random_trailers'];
+			for (let j = 0; j < length(keys); j++) {
+				const k = keys[j];
+				if (c[k] == null) c[k] = 0;
+			}
+			return c;
+		}
+	}
+	return {};
+}
+
+// Values the UI needs to build a client .conf for a found endpoint. The engine's
+// declaration order matters here: this ucode build does not hoist function
+// declarations, so conf_base must come after get_settings().
+function conf_base() {
+	const a = account_status();
+	const s = get_settings();
+	const rc = result_conf();
+	const I1_DEFAULT = '<b 0xc10000000114367096bb0fb3f58f3a3fb8aaacd61d63a1c8a40e14f7374b8a62dccba6431716c3abf6f5afbcfb39bd008000047c32e268567c652e6f4db58bff759bc8c5aaca183b87cb4d22938fe7d8dca22a679a79e4d9ee62e4bbb3a380dd78d4e8e48f26b38a1d42d76b371a5a9a0444827a69d1ab5872a85749f65a4104e931740b4dc1e2dd77733fc7fac4f93011cd622f2bb47e85f71992e2d585f8dc765a7a12ddeb879746a267393ad023d267c4bd79f258703e27345155268bd3cc0506ebd72e2e3c6b5b0f005299cd94b67ddabe30389c4f9b5c2d512dcc298c14f14e9b7f931e1dc397926c31fbb7cebfc668349c218672501031ecce151d4cb03c4c660b6c6fe7754e75446cd7de09a8c81030c5f6fb377203f551864f3d83e27de7b86499736cbbb549b2f37f436db1cae0a4ea39930f0534aacdd1e3534bc87877e2afabe959ced261f228d6362e6fd277c88c312d966c8b9f67e4a92e757773db0b0862fb8108d1d8fa262a40a1b4171961f0704c8ba314da2482ac8ed9bd28d4b50f7432d89fd800c25a50c5e2f5c0710544fef5273401116aa0572366d8e49ad758fcb29e6a92912e644dbe227c247cb3417eabfab2db16796b2fba420de3b1dc94e8361f1f324a331ddaf1e626553138860757fd0bf687566108b77b70fb9f8f8962eca599c4a70ed373666961a8cb506b96756d9e28b94122b20f16b54f118c0e603ce0b831efea614ad836df6cf9affbdd09596412547496967da758cec9080295d853b0861670b71d9abde0d562b1a6de82782a5b0c14d297f27283a895abc889a5f6703f0e6eb95f67b2da45f150d0d8ab805612d570c2d5cb6997ac3a7756226c2f5c8982ffbd480c5004b0660a3c9468945efde90864019a2b519458724b55d766e16b0da25c0557c01f3c11ddeb024b62e303640e17fdd57dedb3aeb4a2c1b7c93059f9c1d7118d77caac1cd0f6556e46cbc991c1bb16970273dea833d01e5090d061a0c6d25af2415cd2878af97f6d0e7f1f936247b394ecb9bd484da6be936dee9b0b92dc90101a1b4295e97a9772f2263eb09431995aa173df4ca2abd687d87706f0f93eaa5e13cbe3b574fa3cfe94502ace25265778da6960d561381769c24e0cbd7aac73c16f95ae74ff7ec38124f7c722b9cb151d4b6841343f29be8f35145e1b27021056820fed77003df8554b4155716c8cf6049ef5e318481460a8ce3be7c7bfac695255be84dc491c19e9dedc449dd3471728cd2a3ee51324ccb3eef121e3e08f8e18f0006ea8957371d9f2f739f0b89e4db11e5c6430ada61572e589519fbad4498b460ce6e4407fc2d8f2dd4293a50a0cb8fcaaf35cd9a8cc097e3603fbfa08d9036f52b3e7fcce11b83ad28a4ac12dba0395a0cc871cefd1a2856fffb3f28d82ce35cf80579974778bab13d9b3578d8c75a2d196087a2cd439aff2bb33f2db24ac175fff4ed91d36a4cdbfaf3f83074f03894ea40f17034629890da3efdbb41141b38368ab532209b69f057ddc559c19bc8ae62bf3fd564c9a35d9a83d14a95834a92bae6d9a29ae5e8ece07910d16433e4c6230c9bd7d68b47de0de9843988af6dc88b5301820443bd4d0537778bf6b4c1dd067fcf14b81015f2a67c7f2a28f9cb7e0684d3cb4b1c24d9b343122a086611b489532f1c3a26779da1706c6759d96d8ab>';
+	// Mirror the scan: the .conf has to carry the same protocol and the same
+	// obfuscation the engine actually tested, otherwise "export" hands out a
+	// config that was never proven to work. The engine records proto for every
+	// run, so a plain wg scan must not inherit AWG fields from the form.
+	const proto = rc.proto ? rc.proto : (s.proto || 'awg');
+	const is_awg = (proto == 'awg' || proto == 'awg31');
+	const is_awg31 = (proto == 'awg31');
+	const pick = function(fromResult, fromForm, dflt) {
+		if (fromResult != null) return '' + fromResult;
+		if (fromForm != null) return '' + fromForm;
+		return dflt;
+	};
+	return {
+		registered: a.registered,
+		address: (rc.address ? rc.address : (a.address ? a.address + '/32' : (uci_get('network.warp.addresses') || '172.16.0.2/32'))),
+		private_key: a.private_key || uci_get('network.warp.private_key'),
+		peer_public_key: a.peer_public_key || uci_get('network.warp_peer.public_key') || 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=',
+		jc: is_awg ? pick(rc.jc, s.jc, uci_get('network.warp.awg_jc') || '6') : '',
+		jmin: is_awg ? pick(rc.jmin, s.jmin, uci_get('network.warp.awg_jmin') || '10') : '',
+		jmax: is_awg ? pick(rc.jmax, s.jmax, uci_get('network.warp.awg_jmax') || '50') : '',
+		// rc.i1 == '' is meaningful: I1 was explicitly disabled.
+		i1: is_awg ? (rc.i1 != null ? rc.i1 : (s.i1 || uci_get('network.warp.awg_i1') || I1_DEFAULT)) : '',
+		proto: proto,
+		// MASQUE's only "config" is usque's, where the SNI is the part DPI cares
+		// about. The engine records what it tested; fall back to the form for
+		// results written before that field existed.
+		masque_sni: rc.masque_sni ? rc.masque_sni : (s.masque_sni || ''),
+		awg31_padding: is_awg31 ? pick(rc.awg31_padding, s.awg31_padding, '16-128') : '',
+		awg31_rekey_after: is_awg31 ? pick(rc.awg31_rekey_after, s.awg31_rekey_after, '') : '',
+		awg31_rekey_timeout: is_awg31 ? pick(rc.awg31_rekey_timeout, s.awg31_rekey_timeout, '') : '',
+		awg31_reject_after: is_awg31 ? pick(rc.awg31_reject_after, s.awg31_reject_after, '') : '',
+		awg31_keepalive_timeout: is_awg31 ? pick(rc.awg31_keepalive_timeout, s.awg31_keepalive_timeout, '') : '',
+		awg31_max_handshakes: is_awg31 ? pick(rc.awg31_max_handshakes, s.awg31_max_handshakes, '') : '',
+		disable_cookies: (is_awg31 && rc.disable_cookies) ? 1 : 0,
+		// RandomTrailers is on by default for 3.1 in the engine; a result that
+		// predates the conf block still has to export it.
+		random_trailers: is_awg31 ? ((rc.random_trailers != null) ? (rc.random_trailers ? 1 : 0) : 1) : 0,
+		dns: rc.dns ? rc.dns : '1.1.1.1, 1.0.0.1',
+		mtu: rc.mtu ? ('' + rc.mtu) : (uci_get('network.warp.mtu') || '1280'),
+		keepalive: rc.keepalive ? ('' + rc.keepalive) : (uci_get('network.warp_peer.persistent_keepalive') || '25'),
+		allowed_ips: rc.allowed_ips ? rc.allowed_ips : (uci_get('network.warp_peer.allowed_ips') || '0.0.0.0/0'),
+	};
 }
 
 function json_array_of_strings(list) {
@@ -482,8 +466,9 @@ function save_opts(req) {
 	const before = read_json_file(SETTINGS) ?? {};
 	const merged = {};
 	// Start from what is stored so a partial update never wipes a field.
-	for (let k in get_settings())
-		if (k != 'subnets') merged[k] = get_settings()[k];
+	const current = get_settings();
+	for (let k in current)
+		if (k != 'subnets') merged[k] = current[k];
 
 	if (a.hosts != null) merged.hosts = clamp(to_int(a.hosts, DEFAULTS.hosts), 1, HOSTS_MAX);
 	if (a.timeout != null) merged.timeout = clamp(to_int(a.timeout, DEFAULTS.timeout), 1, TIMEOUT_MAX);
@@ -512,6 +497,24 @@ function save_opts(req) {
 	if (a.gen_i1 != null) merged.gen_i1 = trim_or(a.gen_i1, '');
 	if (a.i1 != null) merged.i1 = trim_or(a.i1, '');
 	if (a.i1_sni != null) merged.i1_sni = trim_or(a.i1_sni, '');
+	if (a.auto_i1 != null) merged.auto_i1 = a.auto_i1 ? 1 : 0;
+	if (a.masque_sni != null) merged.masque_sni = trim_or(a.masque_sni, '');
+	if (a.masque_proto != null) merged.masque_proto = trim_or(a.masque_proto, 'masque');
+	if (a.masque_attempts != null) merged.masque_attempts = clamp(to_int(a.masque_attempts, 3), 1, 20);
+	if (a.awg31_disable_cookies != null) merged.awg31_disable_cookies = a.awg31_disable_cookies ? 1 : 0;
+	if (a.awg31_random_trailers != null) merged.awg31_random_trailers = a.awg31_random_trailers ? 1 : 0;
+	if (a.mtu != null) merged.mtu = clamp(to_int(a.mtu, 0), 0, 9000);
+	if (a.dns != null) merged.dns = trim_or(a.dns, '');
+	if (a.best_by != null) merged.best_by = trim_or(a.best_by, 'ping');
+	if (a.sweep_ports != null) merged.sweep_ports = trim_or(a.sweep_ports, '');
+	if (a.ping_target != null) merged.ping_target = trim_or(a.ping_target, '');
+	if (a.custom_target != null) merged.custom_target = trim_or(a.custom_target, '');
+	const awg31keys = ['awg31_padding', 'awg31_rekey_after', 'awg31_rekey_timeout',
+	                   'awg31_reject_after', 'awg31_keepalive_timeout', 'awg31_max_handshakes'];
+	for (let i = 0; i < length(awg31keys); i++) {
+		let key = awg31keys[i];
+		if (a[key] != null) merged[key] = trim_or(a[key], '');
+	}
 	if (a.exclude != null) merged.exclude = a.exclude;
 	if (a.exclude_nodes != null) merged.exclude_nodes = a.exclude_nodes;
 	if (a.include_nodes != null) merged.include_nodes = a.include_nodes;
@@ -540,6 +543,24 @@ function save_opts(req) {
 		',"gen_i1":"' + json_escape(merged.gen_i1) + '"' +
 		',"i1":"' + json_escape(merged.i1) + '"' +
 		',"i1_sni":"' + json_escape(merged.i1_sni) + '"' +
+		',"auto_i1":' + (merged.auto_i1 ? 1 : 0) +
+		',"masque_sni":"' + json_escape(merged.masque_sni || '') + '"' +
+		',"masque_proto":"' + json_escape(merged.masque_proto || 'masque') + '"' +
+		',"masque_attempts":' + (merged.masque_attempts || 3) +
+		',"mtu":' + (merged.mtu || 0) +
+		',"dns":"' + json_escape(merged.dns || '') + '"' +
+		',"best_by":"' + json_escape(merged.best_by || 'ping') + '"' +
+		',"sweep_ports":"' + json_escape(merged.sweep_ports || '') + '"' +
+		',"ping_target":"' + json_escape(merged.ping_target || '') + '"' +
+		',"custom_target":"' + json_escape(merged.custom_target || '') + '"' +
+		',"awg31_padding":"' + json_escape(merged.awg31_padding) + '"' +
+		',"awg31_rekey_after":"' + json_escape(merged.awg31_rekey_after) + '"' +
+		',"awg31_rekey_timeout":"' + json_escape(merged.awg31_rekey_timeout) + '"' +
+		',"awg31_reject_after":"' + json_escape(merged.awg31_reject_after) + '"' +
+		',"awg31_keepalive_timeout":"' + json_escape(merged.awg31_keepalive_timeout) + '"' +
+		',"awg31_max_handshakes":"' + json_escape(merged.awg31_max_handshakes) + '"' +
+		',"awg31_disable_cookies":' + (merged.awg31_disable_cookies ? 1 : 0) +
+		',"awg31_random_trailers":' + (merged.awg31_random_trailers == null ? 1 : (merged.awg31_random_trailers ? 1 : 0)) +
 		',"exclude":' + json_array_of_strings(merged.exclude) +
 		',"exclude_nodes":' + json_array_of_strings(merged.exclude_nodes) +
 		',"include_nodes":' + json_array_of_strings(merged.include_nodes) +
@@ -590,7 +611,15 @@ function build_scan_args(s) {
 	push(args, '-t', '' + s.timeout);
 	push(args, '-jt', '' + s.jobs);
 	if (s.port) push(args, '--port', '' + s.port);
+	if (s.sweep_ports) push(args, '--sweep-ports', s.sweep_ports);
+	if (s.custom_target) push(args, '--target', s.custom_target);
 	if (s.ipv6) push(args, '-6');
+	if (s.mtu) push(args, '--mtu', '' + s.mtu);
+	if (s.dns) push(args, '--dns', s.dns);
+	if (s.ping_target) push(args, '--ping-target', s.ping_target);
+	if (s.best_by && s.best_by != 'ping') push(args, '--best-by', s.best_by);
+	if (s.masque_sni) push(args, '--masque-sni', s.masque_sni);
+	if (s.masque_attempts) push(args, '--masque-attempts', '' + s.masque_attempts);
 	if (s.speed) {
 		push(args, '--speed');
 		// Without a cap the engine measures every endpoint the tables pick,
@@ -606,12 +635,32 @@ function build_scan_args(s) {
 	if (length(s.exclude_nodes)) push(args, '--exclude-node', join_list(s.exclude_nodes, ','));
 
 	// obfuscation
-	if (s.gen_i1) push(args, '--gen-i1', s.gen_i1);
-	if (s.i1) push(args, '--i1', s.i1);
-	if (s.i1_sni) push(args, '--i1-sni', s.i1_sni);
-	if (s.jc != null) push(args, '-jc', '' + s.jc);
-	if (s.jmin != null) push(args, '-jmin', '' + s.jmin);
-	if (s.jmax != null) push(args, '-jmax', '' + s.jmax);
+	const awg = s.proto == 'awg' || s.proto == 'awg31';
+	if (awg && s.gen_i1) push(args, '--gen-i1', s.gen_i1);
+	if (awg && s.auto_i1) push(args, '--auto-i1');
+	if (awg && s.i1) push(args, '--i1', s.i1);
+	if (awg && s.i1_sni && s.gen_i1) push(args, '--i1-sni', s.i1_sni);
+	if (awg && s.jc != null) push(args, '-jc', '' + s.jc);
+	if (awg && s.jmin != null) push(args, '-jmin', '' + s.jmin);
+	if (awg && s.jmax != null) push(args, '-jmax', '' + s.jmax);
+	if (s.proto == 'awg31') {
+		if (s.awg31_disable_cookies) push(args, '--disable-cookies');
+		if (s.awg31_random_trailers === 0) push(args, '--random-trailers=false');
+		const awg31keys = ['awg31_padding', 'awg31_rekey_after', 'awg31_rekey_timeout',
+		                   'awg31_reject_after', 'awg31_keepalive_timeout', 'awg31_max_handshakes'];
+		const awg31flags = {
+			awg31_padding: '--padding',
+			awg31_rekey_after: '--rekey-after',
+			awg31_rekey_timeout: '--rekey-timeout',
+			awg31_reject_after: '--reject-after',
+			awg31_keepalive_timeout: '--keepalive-timeout',
+			awg31_max_handshakes: '--max-handshakes'
+		};
+		for (let i = 0; i < length(awg31keys); i++) {
+			let key = awg31keys[i];
+			if (s[key]) push(args, awg31flags[key], s[key]);
+		}
+	}
 
 	// The engine has no subnet-exclude flag, so the UI subtracts them from the
 	// pool list and passes the remainder as explicit --target.
@@ -619,6 +668,199 @@ function build_scan_args(s) {
 	if (targets != null) push(args, '--target', targets);
 
 	return args;
+}
+
+function tool_running() {
+	const pid = trim(read_file(TOOL_PID) ?? '');
+	return length(pid) && file_exists('/proc/' + pid);
+}
+
+function run_tool(req, kind) {
+	if (scan_running() || tool_running()) return { error: 'another operation is already running' };
+	ensure_rundir();
+	try { unlink(TOOL_RESULT); } catch (e) {}
+	try { unlink(TOOL_PID); } catch (e) {}
+	writefile(TOOL_LOG, '');
+	const s = get_settings();
+	let proto = kind == 'find-sni' ? (s.masque_proto || 'masque') : 'awg';
+	let args = [kind, '-a', ACCOUNT, '--plain', '--json',
+		'-t', '' + s.timeout, '-jt', '' + s.jobs];
+	// find-junk is AmneziaWG-only and fixes its protocol in code; it has no -p.
+	if (kind == 'find-sni') push(args, '-p', proto);
+	// find-sni has a fixed one-address-per-subnet sample and does not register
+	// -n at all; sending it would abort the command before it starts.
+	if (kind == 'find-junk') push(args, '-n', '' + max(1, s.sample));
+	if (s.ipv6) push(args, '-6');
+	if (s.custom_target) push(args, '--target', s.custom_target);
+	// Both subcommands register --masque-sni. Everything below is command
+	// specific: passing an unregistered flag kills the engine at flag parsing,
+	// so the UI would report "started" for a tool that never ran.
+	if (s.masque_sni) push(args, '--masque-sni', s.masque_sni);
+	if (kind == 'find-junk') {
+		push(args, '--threshold', '95');
+		if (s.gen_i1) push(args, '--gen-i1', s.gen_i1);
+		if (s.i1) push(args, '--i1', s.i1);
+	} else {
+		push(args, '--threshold', '70');
+		if (s.masque_attempts) push(args, '--masque-attempts', '' + s.masque_attempts);
+	}
+	let cmd = BIN;
+	for (let i = 0; i < length(args); i++) cmd += ' ' + shellquote(args[i]);
+	cmd += ' > ' + shellquote(TOOL_RESULT) + ' 2>> ' + shellquote(TOOL_LOG);
+	command('setsid sh -c ' + shellquote('echo $$ > ' + TOOL_PID + '; exec ' + cmd) +
+		' < /dev/null > /dev/null 2>&1 &');
+	// Do not claim a search started before setsid wrote its pidfile; the page
+	// would otherwise read an empty result and stop polling immediately.
+	let waited = 0;
+	while (waited < 40 && !file_exists(TOOL_PID)) {
+		command('sleep 0.05');
+		waited++;
+	}
+	const pid = trim(read_file(TOOL_PID) ?? '');
+	if (!length(pid) || !file_exists('/proc/' + pid))
+		return { error: kind + ' did not start - see logread | grep rrws' };
+	rpclog(kind, 'pid=' + pid);
+	return { started: true, operation: kind };
+}
+
+function tool_socks(req) {
+	const activeSocks = trim(read_file(SOCKS_PID) ?? '');
+	if (scan_running() || tool_running() || (length(activeSocks) && file_exists('/proc/' + activeSocks)))
+		return { error: 'another operation is already running' };
+	const a = req.args ?? {};
+	const proto = trim_or(a.proto, get_settings().proto);
+	const port = clamp(to_int(a.port, 1080), 1, 65535);
+	const endpoint = trim_or(a.endpoint, '');
+	if (!length(endpoint)) return { error: 'endpoint required' };
+
+	// The proxy has to use the obfuscation the endpoint was found with. Using
+	// the form's current values would test a different tunnel than the scan.
+	let args = ['socks', '-a', ACCOUNT, '-e', endpoint, '-P', '' + port, '-p', proto];
+	if (substr(proto, 0, 6) == 'masque') {
+		if (a.masque_sni) push(args, '--masque-sni', a.masque_sni);
+		if (a.masque_attempts) push(args, '--masque-attempts', '' + a.masque_attempts);
+	} else {
+		const awg = proto == 'awg' || proto == 'awg31';
+		if (awg && a.i1) push(args, '--i1', a.i1);
+		else if (awg) push(args, '--i1', 'none');
+		const junkKeys = ['jc', 'jmin', 'jmax'];
+		for (let i = 0; i < length(junkKeys); i++) {
+			const k = junkKeys[i];
+			if (a[k]) push(args, '-' + k, '' + a[k]);
+		}
+		if (proto == 'awg31') {
+			if (a.awg31_disable_cookies) push(args, '--disable-cookies');
+			if (a.awg31_random_trailers === false) push(args, '--random-trailers=false');
+			const ranges = {
+				awg31_padding: '--padding', awg31_rekey_after: '--rekey-after',
+				awg31_rekey_timeout: '--rekey-timeout', awg31_reject_after: '--reject-after',
+				awg31_keepalive_timeout: '--keepalive-timeout', awg31_max_handshakes: '--max-handshakes'
+			};
+			for (let k in ranges)
+				if (a[k]) push(args, ranges[k], a[k]);
+		}
+		if (a.mtu) push(args, '--mtu', '' + a.mtu);
+		if (a.dns) push(args, '--dns', a.dns);
+	}
+	let cmd = BIN;
+	for (let i = 0; i < length(args); i++) cmd += ' ' + shellquote(args[i]);
+	ensure_rundir();
+	writefile(TOOL_LOG, '');
+	try { unlink(SOCKS_PID); } catch (e) {}
+	command('setsid sh -c ' + shellquote('echo $$ > ' + SOCKS_PID + '; exec ' + cmd) +
+		' >> ' + shellquote(TOOL_LOG) + ' 2>&1 < /dev/null &');
+
+	// Same bounded wait as scan_start: "started" must not be reported before
+	// the pidfile exists, or the page will claim a proxy that never came up.
+	let waited = 0;
+	while (waited < 40 && !file_exists(SOCKS_PID)) {
+		command('sleep 0.05');
+		waited++;
+	}
+	const pid = trim(read_file(SOCKS_PID) ?? '');
+	const alive = length(pid) && file_exists('/proc/' + pid);
+	if (!alive)
+		return { error: 'SOCKS did not start - see logread | grep rrws and the operation log' };
+	rpclog('startSocks', proto + ' ' + endpoint + ' port ' + port);
+	return { started: true, port: port };
+}
+
+function stop_socks() {
+	const pid = trim(read_file(SOCKS_PID) ?? '');
+	if (length(pid)) {
+		const pgid = trim(command("awk '{print $5}' /proc/" + pid + '/stat 2>/dev/null'));
+		if (length(pgid)) command('kill -TERM -- -' + pgid + ' 2>/dev/null');
+		command('kill -TERM ' + pid + ' 2>/dev/null');
+	}
+	try { unlink(SOCKS_PID); } catch (e) {}
+	rpclog('stopSocks', 'pid=' + pid);
+	return { stopped: true };
+}
+
+function stop_tool() {
+	const pid = trim(read_file(TOOL_PID) ?? '');
+	if (length(pid)) command('kill -TERM ' + pid + ' 2>/dev/null');
+	try { unlink(TOOL_PID); } catch (e) {}
+	return { stopped: true };
+}
+
+function render_config(req) {
+	const a = req.args ?? {};
+	const endpoint = trim_or(a.endpoint, '');
+	const format = trim_or(a.format, 'native');
+	// The result carries the protocol actually scanned. A form that has since
+	// changed must not silently turn a MASQUE result into an AWG config, or the
+	// other way round.
+	let proto = trim_or(a.proto, get_settings().proto);
+	const isMasque = substr(proto, 0, 6) == 'masque';
+	let engineFormat = format;
+	if (format == 'usque') {
+		if (!isMasque)
+			return { error: 'usque config.json is only for MASQUE endpoints' };
+		// usque is not a -conf-type: a MASQUE "native" render IS config.json.
+		engineFormat = 'native';
+	}
+	if (format == 'amneziavpn' && isMasque)
+		return { error: 'AmneziaVPN does not support MASQUE endpoints' };
+	if (!length(endpoint)) return { error: 'endpoint required' };
+	let args = ['render-config', '-a', ACCOUNT, '-e', endpoint, '-p', proto,
+		'--conf-type', engineFormat];
+	if (isMasque && a.masque_sni) push(args, '--masque-sni', a.masque_sni);
+	const junkKeys = ['jc', 'jmin', 'jmax'];
+	for (let i = 0; i < length(junkKeys); i++) {
+		const key = junkKeys[i];
+		if (a[key] != null && a[key] !== '') push(args, '--' + key, '' + a[key]);
+	}
+	if (a.i1) push(args, '--i1', a.i1);
+	else if (proto == 'awg' || proto == 'awg31') push(args, '--i1', 'none');
+	if (a.i1_sni) push(args, '--i1-sni', a.i1_sni);
+	if (a.ipv6) push(args, '-6');
+	if (a.awg31_disable_cookies && proto == 'awg31') push(args, '--disable-cookies');
+	if (a.awg31_random_trailers === false && proto == 'awg31') push(args, '--random-trailers=false');
+	if (a.mtu) push(args, '--mtu', '' + a.mtu);
+	if (a.dns) push(args, '--dns', a.dns);
+	const rangeKeys = ['padding', 'rekey_after', 'rekey_timeout', 'reject_after',
+		'keepalive_timeout', 'max_handshakes'];
+	for (let i = 0; i < length(rangeKeys); i++) {
+		const key = rangeKeys[i];
+		const value = a['awg31_' + key];
+		if (value) {
+			const flag = { padding: '--padding', rekey_after: '--rekey-after',
+				rekey_timeout: '--rekey-timeout', reject_after: '--reject-after',
+				keepalive_timeout: '--keepalive-timeout', max_handshakes: '--max-handshakes' }[key];
+			push(args, flag, value);
+		}
+	}
+	let cmd = BIN;
+	for (let i = 0; i < length(args); i++) cmd += ' ' + shellquote(args[i]);
+	try { unlink(CONFIG_OUT); } catch (e) {}
+	try { unlink(CONFIG_ERR); } catch (e) {}
+	command(cmd + ' > ' + shellquote(CONFIG_OUT) + ' 2> ' + shellquote(CONFIG_ERR));
+	const output = read_file(CONFIG_OUT);
+	if (output == null || !length(output)) {
+		return { error: trim(read_file(CONFIG_ERR) ?? 'config rendering failed') };
+	}
+	return { content: output };
 }
 
 function scan_start(req) {
@@ -638,7 +880,7 @@ function scan_start(req) {
 	if (!engine_runs()) {
 		log_env('движок не запускается (' + BIN + ' version не отвечает)');
 		return { error: 'engine will not run - the package is likely built for a different architecture (' +
-			ENGINE_ARCH + '). Details: logread | grep rrws' };
+			engine_arch() + '). Details: logread | grep rrws' };
 	}
 
 	// Persist what the run used so the form and the result always agree.
@@ -969,8 +1211,8 @@ function register_start(renew) {
 		return { error: 'registration already running' };
 	ensure_rundir();
 	let extra = renew ? ' --fresh' : '';
-	// The ladder script owns the attempt order (standard, then zeroblock, then
-	// opera-proxy); its output and the engine output land in REG_LOG.
+	// The ladder script owns the attempt order (standard, then zeroblock); its
+	// output and the engine output land in REG_LOG.
 	// >> for the same reason as the scan log: scan_log_clear must not leave a
 	// sparse file behind a live registration.
 	const cmd = LADDER + extra + ' >> ' + REG_LOG + ' 2>&1';
@@ -1036,9 +1278,6 @@ const methods = {
 	accountStatus: {
 		call: function() { return account_status(); }
 	},
-	deviceCheck: {
-		call: function() { return device_check(); }
-	},
 	registerLog: {
 		call: function() { return register_log(); }
 	},
@@ -1070,6 +1309,12 @@ const methods = {
 			sample: 0, timeout: 0, jobs: 0, port: 0,
 			jc: 0, jmin: 0, jmax: 0,
 			proto: '', gen_i1: '', i1: '', i1_sni: '',
+			awg31_padding: '', awg31_rekey_after: '', awg31_rekey_timeout: '',
+			awg31_reject_after: '', awg31_keepalive_timeout: '', awg31_max_handshakes: '',
+			awg31_disable_cookies: false, awg31_random_trailers: false,
+			auto_i1: false, masque_sni: '', masque_proto: '', masque_attempts: 0,
+			mtu: 0, dns: '',
+			best_by: '', sweep_ports: '', ping_target: '', custom_target: '',
 			tg: false, tg_only: false, tun_ping: false, tun_ping_count: 0,
 			stable_only: false,
 			full: false, ipv6: false, speed: false, speed_top: 0,
@@ -1093,6 +1338,48 @@ const methods = {
 	},
 	scanResultClear: {
 		call: function() { return scan_result_clear(); }
+	},
+	toolStatus: {
+		call: function() {
+			const pid = trim(read_file(TOOL_PID) ?? '');
+			const socksPid = trim(read_file(SOCKS_PID) ?? '');
+			return { running: tool_running(), socks_running: length(socksPid) && file_exists('/proc/' + socksPid) };
+		}
+	},
+	toolResult: {
+		call: function() {
+			return { result: read_json_file(TOOL_RESULT), log: read_file(TOOL_LOG) ?? '' };
+		}
+	},
+	stopTool: {
+		call: function() { return stop_tool(); }
+	},
+	findJunk: {
+		args: {},
+		call: function() { return run_tool(null, 'find-junk'); }
+	},
+	findSNI: {
+		args: {},
+		call: function() { return run_tool(null, 'find-sni'); }
+	},
+	startSocks: {
+		args: { endpoint: '', port: 0, proto: '', masque_sni: '', masque_attempts: 0,
+			i1: '', jc: 0, jmin: 0, jmax: 0, mtu: 0, dns: '',
+			awg31_padding: '', awg31_rekey_after: '', awg31_rekey_timeout: '',
+			awg31_reject_after: '', awg31_keepalive_timeout: '', awg31_max_handshakes: '',
+			awg31_disable_cookies: false, awg31_random_trailers: false },
+		call: function(req) { return tool_socks(req); }
+	},
+	stopSocks: {
+		call: function() { return stop_socks(); }
+	},
+	renderConfig: {
+		args: { endpoint: '', proto: '', format: '', jc: 0, jmin: 0, jmax: 0, i1: '',
+			i1_sni: '', mtu: 0, dns: '', ipv6: false, masque_sni: '', awg31_padding: '',
+			awg31_rekey_after: '', awg31_rekey_timeout: '', awg31_reject_after: '',
+			awg31_keepalive_timeout: '', awg31_max_handshakes: '',
+			awg31_disable_cookies: false, awg31_random_trailers: false },
+		call: function(req) { return render_config(req); }
 	},
 	scanLog: {
 		call: function() { return scan_log(); }

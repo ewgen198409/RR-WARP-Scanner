@@ -44,8 +44,8 @@ func TestJSONFromPhaseReportsCounts(t *testing.T) {
 	if rep.TGOK != 1 {
 		t.Errorf("tg_working = %d, want 1", rep.TGOK)
 	}
-	if len(rep.Endpoints) != 3 {
-		t.Fatalf("endpoints = %d, want 3", len(rep.Endpoints))
+	if len(rep.Endpoints) != 4 {
+		t.Fatalf("endpoints = %d, want 4 (preserve failed probes for LuCI)", len(rep.Endpoints))
 	}
 	if rep.TGTotal != len(telegramDCs) {
 		t.Errorf("tg_total = %d, want %d", rep.TGTotal, len(telegramDCs))
@@ -89,11 +89,58 @@ func TestJSONFieldNamesAreStable(t *testing.T) {
 	for _, k := range []string{
 		"endpoint", "ip", "node", "country", "city", "ping_ms", "tun_ping_ms",
 		"loss_pct", "torn", "tg_seen", "tg_ok", "tg_rtt_ms", "tg_dcs", "tg_total", "measured",
-		"speed_mbps", "speed_measured",
+		"speed_mbps", "speed_measured", "probed",
 	} {
 		if _, ok := first[k]; !ok {
 			t.Errorf("missing endpoint key %q", k)
 		}
+	}
+}
+
+func TestJSONCarriesActualObfuscation(t *testing.T) {
+	// The exported .conf is built from this block after LuCI reloads confBase.
+	// It must be the values the engine actually tested, not the form defaults:
+	// -gen-i1 generates a new I1 and Jc/Jmin/Jmax are randomised when unset.
+	origJc, origJmin, origJmax, origI1 := awgJc, awgJmin, awgJmax, awgI1
+	origPad := awg31Ranges[0].value
+	defer func() {
+		awgJc, awgJmin, awgJmax, awgI1 = origJc, origJmin, origJmax, origI1
+		awg31Ranges[0].value = origPad
+	}()
+	awgJc, awgJmin, awgJmax = 5, 21, 99
+	awgI1 = "<b 0xdeadbeef>"
+	awg31Ranges[0].value = "16-64"
+
+	rep := jsonFromPhase(phaseResult{run: protoRun{kindAWG31, protoAWG31}})
+	if rep.Conf == nil {
+		t.Fatal("AWG report must carry conf")
+	}
+	c := rep.Conf
+	if c.Proto != protoAWG31 || c.JC != 5 || c.JMin != 21 || c.JMax != 99 {
+		t.Errorf("conf junk = %q %d/%d/%d", c.Proto, c.JC, c.JMin, c.JMax)
+	}
+	if c.I1 != "<b 0xdeadbeef>" {
+		t.Errorf("conf I1 = %q, want the generated chain", c.I1)
+	}
+	if c.AWG31Padding != "16-64" {
+		t.Errorf("conf awg31 padding = %q", c.AWG31Padding)
+	}
+
+	plain := jsonFromPhase(phaseResult{run: protoRun{kindWG, protoWG}})
+	if plain.Conf == nil || plain.Conf.Proto != protoWG {
+		t.Fatalf("plain WireGuard must still record its protocol, got %+v", plain.Conf)
+	}
+	if plain.Conf.JC != 0 || plain.Conf.I1 != "" {
+		t.Errorf("plain WireGuard must carry no obfuscation, got %+v", plain.Conf)
+	}
+
+	// An IPv6 scan exports a /128 address and ::/0, exactly like renderIface.
+	origV6 := warpAddressV6
+	warpAddressV6 = "2606:4700:110:8a36::1"
+	defer func() { warpAddressV6 = origV6 }()
+	v6 := jsonFromPhaseOpts(phaseResult{run: protoRun{kindWG, protoWG}}, options{ipv6: true})
+	if v6.Conf.Address != warpAddressV6+"/128" || v6.Conf.AllowedIPs != "::/0" {
+		t.Errorf("IPv6 conf = %q / %q", v6.Conf.Address, v6.Conf.AllowedIPs)
 	}
 }
 

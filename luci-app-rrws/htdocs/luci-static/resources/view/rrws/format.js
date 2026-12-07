@@ -5,6 +5,7 @@
 // cards: .conf generation, copy-to-clipboard, coloured metrics, Telegram badge.
 
 var TG_TOTAL = 5;
+var rpcModule = null;
 
 // Account data (keys, addresses, obfuscation settings) the .conf is built from.
 var confData = null;
@@ -39,16 +40,37 @@ function copyText(txt, btn) {
 // AmneziaWG client config for one found endpoint, built from confBase + account.
 function makeConf(endpoint) {
 	if (!confData) return '';
+	// Match the engine's renderIface: only AmneziaWG carries Jc/Jmin/Jmax/I1,
+	// and only 3.1 carries the extended parameters. Emitting them for a plain
+	// WireGuard run would hand out a config that claims obfuscation it never had.
+	var proto = confData.proto || 'awg';
+	var isAwg = proto === 'awg' || proto === 'awg31';
 	var l = [];
 	l.push('[Interface]');
 	l.push('PrivateKey = ' + (confData.private_key || ''));
 	l.push('Address = ' + (confData.address || '172.16.0.2/32'));
 	l.push('DNS = ' + (confData.dns || '1.1.1.1, 1.0.0.1'));
 	l.push('MTU = ' + (confData.mtu || '1280'));
-	l.push('Jc = ' + (confData.jc || '6'));
-	l.push('Jmin = ' + (confData.jmin || '10'));
-	l.push('Jmax = ' + (confData.jmax || '50'));
-	if (confData.i1) l.push('I1 = ' + confData.i1);
+	if (isAwg) {
+		l.push('Jc = ' + (confData.jc || '6'));
+		l.push('Jmin = ' + (confData.jmin || '10'));
+		l.push('Jmax = ' + (confData.jmax || '50'));
+		if (confData.i1) l.push('I1 = ' + confData.i1);
+	}
+	if (proto === 'awg31') {
+		l.push('ContentPaddingAddition = ' + (confData.awg31_padding || '16-128'));
+		[
+			['RekeyAfterTime', 'awg31_rekey_after'],
+			['RekeyTimeout', 'awg31_rekey_timeout'],
+			['RejectAfterTime', 'awg31_reject_after'],
+			['KeepaliveTimeout', 'awg31_keepalive_timeout'],
+			['MaxHandshakeAttempts', 'awg31_max_handshakes']
+		].forEach(function(p) {
+			if (confData[p[1]]) l.push(p[0] + ' = ' + confData[p[1]]);
+		});
+		if (confData.disable_cookies) l.push('DisableCookies = on');
+		if (confData.random_trailers) l.push('RandomTrailers = on');
+	}
 	l.push('');
 	l.push('[Peer]');
 	l.push('PublicKey = ' + (confData.peer_public_key || ''));
@@ -59,6 +81,15 @@ function makeConf(endpoint) {
 	// pasted into a textarea (zeroblock's interface field), where a dangling
 	// blank line reads as a stray character and some paste paths keep it.
 	return l.join('\n');
+}
+
+// Title for the .conf export, so a plain WireGuard result is not labelled AWG.
+function confTitle() {
+	var proto = confData ? confData.proto : 'awg';
+	if (proto === 'wg') return 'WireGuard .conf';
+	if (proto === 'awg31') return 'AmneziaWG 3.1 .conf';
+	if (String(proto).indexOf('masque') === 0) return 'usque config.json';
+	return 'AmneziaWG .conf';
 }
 
 // Telegram badge: "5/5" is a full pass, "3/5" a partial (some accounts cannot
@@ -129,8 +160,35 @@ function metric(label, value, color) {
 
 return baseclass.extend({
 	setConf: setConf,
+	getConf: function() { return confData || {}; },
 	copyText: copyText,
 	makeConf: makeConf,
+	renderConfig: function(endpoint, format) {
+		if (!rpcModule) rpcModule = require('view.rrws.rpc');
+		var d = confData || {};
+		var args = {
+			endpoint: endpoint, format: format || 'native', proto: d.proto || 'awg',
+			jc: d.jc || 0, jmin: d.jmin || 0, jmax: d.jmax || 0, i1: d.i1 || '',
+			ipv6: String(d.address || '').indexOf(':') >= 0,
+			mtu: d.mtu || 0, dns: d.dns || '',
+			// The engine records the exact SNI the tunnel was tested with. Send it
+			// back so a usque export is the same configuration that was scanned.
+			masque_sni: d.masque_sni || '',
+			awg31_padding: d.awg31_padding || '',
+			awg31_rekey_after: d.awg31_rekey_after || '',
+			awg31_rekey_timeout: d.awg31_rekey_timeout || '',
+			awg31_reject_after: d.awg31_reject_after || '',
+			awg31_keepalive_timeout: d.awg31_keepalive_timeout || '',
+			awg31_max_handshakes: d.awg31_max_handshakes || '',
+			awg31_disable_cookies: !!d.disable_cookies,
+			awg31_random_trailers: d.random_trailers !== false && d.random_trailers !== 0
+		};
+		return rpcModule.callRenderConfig(args).then(function(res) {
+			if (!res || res.error) throw new Error(res && res.error || 'Не удалось сгенерировать конфигурацию');
+			return res.content || '';
+		});
+	},
+	confTitle: confTitle,
 	tgBadge: tgBadge,
 	pingText: pingText,
 	pingColor: pingColor,

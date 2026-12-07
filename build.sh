@@ -8,6 +8,9 @@
 #   3. pack the archive(s)
 #
 # Run from WSL:  ./build.sh [version] [ipk|apk|both]
+# Pick the engine architecture with TARGET (default: aarch64_cortex-a53):
+#   TARGET=x86_64 ./build.sh 0.3.1-r70 ipk
+#   TARGET=mipsel_24kc ./build.sh 0.3.1-r70 both
 #
 # The .ipk format for opkg >= 0.4 is a single gzip tar holding
 #   ./debian-binary ./control.tar.gz ./data.tar.gz
@@ -19,8 +22,32 @@ ENGINE="$ROOT_DIR/engine"
 STATE="$ROOT_DIR/version.txt"
 PKG_NAME="luci-app-rrws"
 GO_BIN="rrws"
-# OpenWrt target: RouteRich is mediatek/filogic, aarch64_cortex-a53.
-GOARCH_TARGET="arm64"
+# OpenWrt target -> Go architecture. RouteRich is mediatek/filogic
+# (aarch64_cortex-a53); the other two cover generic x86 routers and
+# mipsel_24kc devices. One package per target, never a mixed "all" package:
+# a wrong binary would fail at the first scan with "Exec format error".
+case "${TARGET:-aarch64_cortex-a53}" in
+	aarch64_cortex-a53)
+		PKG_ARCH="aarch64_cortex-a53"
+		GOARCH_TARGET="arm64"
+		GO_ENV="CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0"
+		;;
+	x86_64)
+		PKG_ARCH="x86_64"
+		GOARCH_TARGET="amd64"
+		GO_ENV="CGO_ENABLED=0 GOOS=linux GOARCH=amd64"
+		;;
+	mipsel_24kc)
+		PKG_ARCH="mipsel_24kc"
+		# Go's GOARCH=mips is big-endian; OpenWrt mipsel_24kc is little-endian.
+		GOARCH_TARGET="mipsle"
+		GO_ENV="CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat"
+		;;
+	*)
+		echo "ERROR: unknown TARGET '${TARGET}'. Use aarch64_cortex-a53, x86_64 or mipsel_24kc." >&2
+		exit 1
+		;;
+esac
 
 # Go is not always on PATH in a bare WSL shell, and WSL interop puts the Windows
 if [ -x /usr/local/go/bin/go ]; then
@@ -60,7 +87,7 @@ if [ -z "$VERSION" ]; then
 fi
 case "$FMT" in ipk|apk|both) ;; *) echo "bad format: $FMT (ipk|apk|both)" >&2; exit 1;; esac
 
-echo "==> building $PKG_NAME $VERSION ($FMT)"
+echo "==> building $PKG_NAME $VERSION ($FMT, target $PKG_ARCH)"
 
 # ---------------------------------------------------------------- 1. engine --
 if ! command -v go >/dev/null 2>&1; then
@@ -91,8 +118,7 @@ mkdir -p "$ROOT_DIR/build"
 echo "    cross-compiling engine -> linux/$GOARCH_TARGET (static, no cgo)"
 (
 	cd "$ENGINE"
-	CGO_ENABLED=0 GOOS=linux GOARCH=$GOARCH_TARGET GOARM64=v8.0 \
-		go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
+	env $GO_ENV go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
 		-o "$BIN_PATH" .
 )
 
@@ -157,6 +183,11 @@ cp -a "$SRC/root/." "$WORK/pkg/"
 mkdir -p "$WORK/pkg/www"
 cp -a "$SRC/htdocs/." "$WORK/pkg/www/"
 
+# LuCI diagnostics report which architecture this package was built for. Keep
+# it in the package itself instead of hardcoding aarch64 in the ucode backend.
+mkdir -p "$WORK/pkg/etc"
+printf '%s\n' "$PKG_ARCH" > "$WORK/pkg/etc/rrws-build-arch"
+
 # The compiled engine lands in /usr/bin next to the LuCI helper scripts. It is
 # installed AFTER the CRLF pass below so that sed never touches it - see there.
 mkdir -p "$WORK/pkg/usr/bin"
@@ -187,11 +218,11 @@ INSTALLED_SIZE=$(( INSTALLED_KB * 1024 ))
 # path replaced them.
 DEPENDS="libc, ca-certificates, luci-base, rpcd-mod-ucode"
 
-DESC="RR WARP Scanner (luci-app-rrws). Scans Cloudflare WARP endpoints from the router using a userspace AmneziaWG engine, ranks them by latency and real Telegram reachability, and imports the best into a WARP interface. LuCI page under Services -> RR WARP Scanner."
+DESC="OpenWRT WARP SCANNER (luci-app-rrws). Scans Cloudflare WARP endpoints from the router using a userspace AmneziaWG engine, ranks them by latency and real Telegram reachability, and exports a ready .conf for the best endpoint. LuCI page under Services -> OpenWRT WARP SCANNER."
 
 # ---------------------------------------------------------------- 3. ipk -----
 build_ipk() {
-	local OUT="$ROOT_DIR/build/${PKG_NAME}_${VERSION}_all.ipk"
+	local OUT="$ROOT_DIR/build/${PKG_NAME}_${VERSION}_${PKG_ARCH}.ipk"
 	tar -czf "$WORK/data.tar.gz" --owner=0 --group=0 --numeric-owner -C "$WORK/pkg" .
 
 	cat > "$WORK/control" <<EOF
@@ -201,7 +232,7 @@ Depends: ${DEPENDS}
 Section: luci
 Priority: optional
 Maintainer: RRWS <dev@route-rich.local>
-Architecture: all
+Architecture: ${PKG_ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Description: ${DESC}
 EOF
@@ -215,11 +246,10 @@ EOF
 rm -f /tmp/luci-indexcache* 2>/dev/null
 rm -rf /tmp/luci-modulecache 2>/dev/null
 
-# Architecture self-check, logged where a person will actually look on a foreign
-# router (logread). The package is mostly scripts and is therefore marked "all",
-# while the engine it carries is an aarch64 binary: on any other CPU the install
-# succeeds, the file lands, and the engine dies with "Exec format error" at the
-# first scan - which looks exactly like "the package does nothing".
+# Architecture self-check, logged where a person will actually look (logread).
+# The engine is a target-specific binary: installing an ipk built for another
+# CPU succeeds, the file lands, and the engine dies with "Exec format error" at
+# the first scan - which looks exactly like "the package does nothing".
 ARCH_LOCAL=$(sed -n "s/^DISTRIB_ARCH='\(.*\)'/\1/p" /etc/openwrt_release 2>/dev/null)
 ENGINE_WORKS=no
 if [ -x /usr/bin/rrws ]; then
@@ -233,6 +263,9 @@ if [ "$ENGINE_WORKS" != yes ]; then
 fi
 exit 0
 EOF
+	# The quoted heredoc keeps the runtime shell variables intact; only the
+	# build-time target name is substituted here.
+	sed -i "s/package built for aarch64_cortex-a53/package built for ${PKG_ARCH}/" "$WORK/postinst"
 	chmod 755 "$WORK/postinst"
 
 	cat > "$WORK/prerm" <<'EOF'
@@ -241,10 +274,10 @@ EOF
 # Leave no scan process behind: a running engine holds a tunnel open and keeps
 # the binary busy, which makes the file busy on removal.
 if [ -x /usr/bin/rrws ]; then
-	[ -f /tmp/rrws/pid ] && kill -TERM "$(cat /tmp/rrws/pid 2>/dev/null)" 2>/dev/null
+	[ -f /tmp/rrws-state/pid ] && kill -TERM "$(cat /tmp/rrws-state/pid 2>/dev/null)" 2>/dev/null
 	killall rrws 2>/dev/null
 fi
-rm -f /tmp/rrws/pid /tmp/rrws/progress
+rm -f /tmp/rrws-state/pid /tmp/rrws-state/progress
 exit 0
 EOF
 	chmod 755 "$WORK/prerm"
@@ -258,7 +291,7 @@ EOF
 
 # ---------------------------------------------------------------- 3. apk -----
 build_apk() {
-	local APK_BIN="${APK_BIN:-apk}" OUT="$ROOT_DIR/build/${PKG_NAME}-${VERSION}.apk"
+	local APK_BIN="${APK_BIN:-apk}" OUT="$ROOT_DIR/build/${PKG_NAME}-${VERSION}-${PKG_ARCH}.apk"
 	if ! command -v "$APK_BIN" >/dev/null 2>&1; then
 		echo "apk-tools (apk) not found - skipping .apk" >&2
 		return 0
@@ -276,7 +309,7 @@ EOF
 	cat > "$SCRIPTS/pre-deinstall" <<'EOF'
 #!/bin/sh
 killall rrws 2>/dev/null
-rm -f /tmp/rrws/pid /tmp/rrws/progress
+rm -f /tmp/rrws-state/pid /tmp/rrws-state/progress
 exit 0
 EOF
 	chmod 755 "$SCRIPTS/post-install" "$SCRIPTS/pre-deinstall"
@@ -284,7 +317,7 @@ EOF
 	"$APK_BIN" mkpkg \
 		--info "name:${PKG_NAME}" \
 		--info "version:${VERSION}" \
-		--info "arch:noarch" \
+		--info "arch:${PKG_ARCH}" \
 		--info "description:${DESC}" \
 		--info "license:Apache-2.0" \
 		--info "origin:${PKG_NAME}" \

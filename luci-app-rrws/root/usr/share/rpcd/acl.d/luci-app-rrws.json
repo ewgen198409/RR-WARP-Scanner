@@ -1,18 +1,19 @@
 {
 	"luci-app-rrws": {
-		"description": "Grant access to RR WARP Scanner",
+		"description": "Grant access to OpenWRT WARP SCANNER",
 		"read": {
 			"ubus": {
 				"luci.rrws": [
 					"accountStatus",
-					"deviceCheck",
 					"registerLog",
 					"confBase",
 					"version",
 					"getSettings",
 					"scanStatus",
 					"scanResult",
-					"scanLog"
+					"scanLog",
+					"toolStatus",
+					"toolResult"
 				]
 			},
 			"uci": [ "network" ]
@@ -28,7 +29,13 @@
 					"scanStop",
 					"scanLogClear",
 					"applyBest",
-					"scanResultClear"
+					"scanResultClear",
+					"findJunk",
+					"findSNI",
+					"startSocks",
+					"stopSocks",
+					"stopTool",
+					"renderConfig"
 				]
 			},
 			"uci": [ "network" ]

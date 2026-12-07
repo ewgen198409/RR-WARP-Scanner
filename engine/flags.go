@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -39,6 +40,8 @@ type options struct {
 	accountPath    string
 	genI1          string
 	i1Host         string
+	autoI1         bool
+	i1             string
 	target         string
 	through        string
 	innerProto     string
@@ -58,12 +61,11 @@ type options struct {
 	i1Explicit     bool
 	tunPingCheck   bool
 	speed          bool
-	// speedTop caps the speed phase; 0 keeps the upstream behaviour of
-	// measuring every endpoint the tables pick - too slow for a router page.
+	// LuCI-only knobs kept on top of upstream v0.18: cap the slow speed phase,
+	// probe Telegram through each tunnel, and write a pollable progress file.
 	speedTop     int
 	tg           bool
 	tgOnly       bool
-	jsonOut      bool
 	progressFile string
 	genJunk      bool
 	wantMeta     bool
@@ -71,6 +73,8 @@ type options struct {
 	full         bool
 	plain        bool
 	emoji        bool
+	jsonOut      bool
+	streamJSON   bool
 }
 
 type flagSpec struct {
@@ -101,7 +105,7 @@ var (
 		{"", "tun-ping-count", "N", fmt.Sprintf("echoes per durability burst, %dms apart - a longer burst catches tunnels DPI kills late (default %d, implies -tun-ping)", pingInterval.Milliseconds(), durabilityPings)},
 		{"", "speed", "", "add the SPEED column: after the scan, download-test every endpoint the tables pick, one at a time (slow, and it does not change the ranking)"},
 		{"", "speed-top", "N", "-speed measures only this many endpoints, taken from the top of the table order; 0 measures every endpoint the tables pick"},
-		{"", "tg", "", "add the TG column: dial Telegram's MTProto data centres through each tunnel and report the round-trip to the nearest one, or \"blocked\" when none answer; endpoints that reach Telegram then rank above those that do not"},
+		{"", "tg", "", "add the TG column: dial Telegram's MTProto data centres through each tunnel and report the round-trip, or \"blocked\" when none answer"},
 		{"", "tg-only", "", "keep only endpoints that reached Telegram (implies -tg)"},
 		{"n", "sample", "N", "addresses to sample per subnet"},
 		{"f", "full", "", "scan all 256 addresses per subnet (overrides -sample)"},
@@ -111,7 +115,7 @@ var (
 
 	nestGroup = flagGroup{"WARP-in-WARP", []flagSpec{
 		{"", "through", "ADDR", "scan from inside a tunnel to this endpoint (IP or ip:port, as -best prints): results then exit through that endpoint's region (-tunnel-jobs drops to 1)"},
-		{"", "inner-proto", "wg|awg", "protocol of the tunnels being scanned, which run inside the -through one where DPI cannot see them; -proto stays the outer tunnel, the one that crosses your network"},
+		{"", "inner-proto", "wg|awg|awg31", "protocol of the tunnels being scanned, which run inside the -through one where DPI cannot see them; -proto stays the outer tunnel, the one that crosses your network"},
 	}}
 
 	masqueGroup = flagGroup{"MASQUE", []flagSpec{
@@ -120,12 +124,13 @@ var (
 	}}
 
 	protoGroup = flagGroup{"Protocol", []flagSpec{
-		{"p", "proto", "wg|awg|masque|masque-h2", "tunnel protocol: wg (WireGuard), awg (AmneziaWG), masque (CONNECT-IP over QUIC) or masque-h2 (CONNECT-IP over TCP)"},
+		{"p", "proto", "wg|awg|awg31|masque|masque-h2", "tunnel protocol: wg (WireGuard), awg (AmneziaWG), awg31 (AmneziaWG with the 3.1 parameters), masque (CONNECT-IP over QUIC) or masque-h2 (CONNECT-IP over TCP)"},
 	}}
 
 	awgGroup = flagGroup{"AmneziaWG obfuscation parameters", []flagSpec{
 		{"", "gen-junk", "", "randomize junk params per run (overridden by -jc/-jmin/-jmax)"},
 		{"", "gen-i1", "PROTO", "generate the init packet per run: quic, dns, sip, stun or random"},
+		{"", "auto-i1", "", "walk the built-in I1 profiles until enough tunnels come up (AmneziaWG only)"},
 		{"", "i1-sni", "HOST", "host to mimic in the generated I1 (default: a random well-known host)"},
 		{"", "jc", "N", "junk packet count"},
 		{"", "jmin", "N", "min junk packet size"},
@@ -133,11 +138,13 @@ var (
 		{"", "i1", "PKT", "custom init packet, or \"none\" to send none (default: built-in iCloud probe)"},
 	}}
 
+	awg31Group = flagGroup{"AmneziaWG 3.1 parameters (-proto awg31), RANGE is N or MIN-MAX", awg31Specs()}
+
 	outputGroup = flagGroup{"Output", []flagSpec{
 		{"o", "output", "FILE", "full per-endpoint report file (default warpscout-report-<timestamp>.txt)"},
 		{"", "no-report", "", "skip the report file entirely (overrides -o)"},
 		{"", "conf", "FILE", "write a ready-to-import config for the best endpoint (\"-\" prints it instead)"},
-		{"", "conf-type", "KIND", "format of -conf: native (wg/awg .conf, usque config.json), mihomo or mihomo-json"},
+		{"", "conf-type", "KIND", "format of -conf: native, usque config.json, mihomo, mihomo-json or amneziavpn"},
 		{"", "table-off", "", "add \"Table = off\" to the generated config: bring the interface up without touching routes"},
 		{"", "mtu", "N", "set MTU in the generated config (default: leave the line out)"},
 		{"", "dns", "LIST", "DNS servers in the generated config: comma-separated (default: Cloudflare, following -6)"},
@@ -150,6 +157,9 @@ var (
 		{"", "best-by", "ping|speed", "what makes an endpoint best, both for -best/-conf and for the order of every table: lowest ping (default) or highest download speed (runs the -speed phase, so it takes much longer)"},
 		{"", "plain", "", "force plain line output (no live TUI)"},
 		{"", "emoji", "", "prefix the colo region with a country flag emoji (rendering depends on the terminal)"},
+		{"", "json", "", "print scan results as JSON on stdout"},
+		{"", "stream-json", "", "stream progress and results as newline-delimited JSON on stdout (for GUIs)"},
+		{"", "progress", "FILE", "write scan progress to this file for the LuCI page, which polls instead of reading stdout"},
 	}}
 
 	registerGroup = flagGroup{"Registration", append([]flagSpec{
@@ -183,11 +193,21 @@ var (
 	findJunkI1Group = flagGroup{"AmneziaWG init packet", []flagSpec{
 		{"", "gen-i1", "PROTO", "generate the init packet per attempt: quic, dns, sip, stun or random"},
 		{"", "i1-sni", "HOST", "host to mimic in the generated I1 (default: a random well-known host)"},
+		{"", "i1", "PKT", "custom init packet, or \"none\" to send none (default: Android QUIC profile)"},
 	}}
 
 	plainGroup = flagGroup{"Output", []flagSpec{
 		{"", "plain", "", "force plain line output (no live TUI)"},
 	}}
+
+	renderGroup = flagGroup{"Config", append([]flagSpec{
+		{"e", "endpoint", "ADDR", "endpoint to render the config for (IP or ip:port)"},
+		{"", "conf-type", "KIND", "native, mihomo, mihomo-json or amneziavpn"},
+		{"", "table-off", "", "add \"Table = off\" to a native config"},
+		{"", "mtu", "N", "set MTU in the generated config"},
+		{"", "dns", "LIST", "comma-separated DNS servers"},
+		{"", "no-dns", "", "leave the DNS line out"},
+	}, netSpecs...)}
 )
 
 const defaultTunnelJobs = 10
@@ -246,18 +266,39 @@ func addAWGFlags(fs *flag.FlagSet, o *options) {
 	fs.IntVar(&awgJc, "jc", awgJc, "")
 	fs.IntVar(&awgJmin, "jmin", awgJmin, "")
 	fs.IntVar(&awgJmax, "jmax", awgJmax, "")
-	fs.StringVar(&awgI1, "i1", awgI1, "")
+	fs.StringVar(&o.i1, "i1", "", "")
 	addI1GenFlags(fs, o)
+}
+
+func awg31Specs() []flagSpec {
+	var specs []flagSpec
+	for _, p := range awg31Ranges {
+		specs = append(specs, flagSpec{"", p.flag, "RANGE", p.help})
+	}
+	return append(specs,
+		flagSpec{"", "disable-cookies", "", "never send cookie replies, a fingerprint under active probing"},
+		flagSpec{"", "random-trailers", "", "append random bytes to handshake packets and zeroes inside data packets, -random-trailers=false to turn off"},
+	)
+}
+
+func addAWG31Flags(fs *flag.FlagSet) {
+	for _, p := range awg31Ranges {
+		fs.StringVar(&p.value, p.flag, p.value, "")
+	}
+	fs.BoolVar(&awgDisableCookies, "disable-cookies", false, "")
+	fs.BoolVar(&awgRandomTrailers, "random-trailers", awgRandomTrailers, "")
 }
 
 func addI1GenFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.genI1, "gen-i1", "", "")
 	fs.StringVar(&o.i1Host, "i1-sni", "", "")
+	fs.BoolVar(&o.autoI1, "auto-i1", false, "")
 }
 
 func setupScanFlags(fs *flag.FlagSet, o *options) {
 	addNetFlags(fs, o)
 	addAWGFlags(fs, o)
+	addAWG31Flags(fs)
 	intFlag(fs, &o.tunnelParallel, defaultTunnelJobs, "jt", "tunnel-jobs")
 	intFlagValidate(fs, &o.perSubnet, 5, "n", "sample", validateSample)
 	fs.IntVar(&o.port, "port", 0, "")
@@ -272,7 +313,6 @@ func setupScanFlags(fs *flag.FlagSet, o *options) {
 	fs.IntVar(&o.speedTop, "speed-top", 0, "")
 	fs.BoolVar(&o.tg, "tg", false, "")
 	fs.BoolVar(&o.tgOnly, "tg-only", false, "")
-	fs.BoolVar(&o.jsonOut, "json", false, "")
 	fs.StringVar(&o.progressFile, "progress", "", "")
 	boolFlag(fs, &o.full, "f", "full")
 	fs.StringVar(&o.node, "node", "", "")
@@ -293,6 +333,8 @@ func setupScanFlags(fs *flag.FlagSet, o *options) {
 	fs.BoolVar(&o.noDNS, "no-dns", false, "")
 	fs.BoolVar(&o.plain, "plain", false, "")
 	fs.BoolVar(&o.emoji, "emoji", false, "")
+	fs.BoolVar(&o.jsonOut, "json", false, "")
+	fs.BoolVar(&o.streamJSON, "stream-json", false, "")
 	o.wantMeta = true
 }
 
@@ -311,24 +353,53 @@ func setupRegisterFlags(fs *flag.FlagSet, o *options) {
 
 func setupFindJunkFlags(fs *flag.FlagSet, o *options) {
 	addNetFlags(fs, o)
+	o.confType = confTypeNative
+	fs.StringVar(&o.i1, "i1", "", "")
 	addI1GenFlags(fs, o)
 	intFlag(fs, &o.tunnelParallel, defaultTunnelJobs, "jt", "tunnel-jobs")
 	intFlagValidate(fs, &o.perSubnet, findJunkSample, "n", "sample", validateSample)
 	fs.IntVar(&o.threshold, "threshold", defaultJunkThreshold, "")
 	fs.BoolVar(&o.plain, "plain", false, "")
+	fs.BoolVar(&o.jsonOut, "json", false, "")
+	fs.StringVar(&masqueSNI, "masque-sni", masqueDefaultSNI, "")
 	o.proto = protoAWG
 	o.tunPingCheck = true
 }
 
 func setupFindSNIFlags(fs *flag.FlagSet, o *options) {
 	addNetFlags(fs, o)
+	o.confType = confTypeNative
 	intFlag(fs, &o.tunnelParallel, masqueRoundTargets, "jt", "tunnel-jobs")
 	fs.IntVar(&o.threshold, "threshold", defaultSNIThreshold, "")
 	fs.IntVar(&masqueAttempts, "masque-attempts", masqueDefaultAttempts, "")
 	fs.BoolVar(&o.plain, "plain", false, "")
+	fs.BoolVar(&o.jsonOut, "json", false, "")
+	fs.StringVar(&masqueSNI, "masque-sni", masqueDefaultSNI, "")
 	strFlag(fs, &o.proto, protoMASQUE, "p", "proto")
 	o.perSubnet = findSNISample
 	o.tunPingCheck = true
+}
+
+func setupRenderConfigFlags(fs *flag.FlagSet, o *options) {
+	addNetFlags(fs, o)
+	fs.BoolVar(&o.genJunk, "gen-junk", false, "")
+	fs.IntVar(&awgJc, "jc", awgJc, "")
+	fs.IntVar(&awgJmin, "jmin", awgJmin, "")
+	fs.IntVar(&awgJmax, "jmax", awgJmax, "")
+	fs.StringVar(&o.i1, "i1", "", "")
+	addI1GenFlags(fs, o)
+	addAWG31Flags(fs)
+	fs.StringVar(&o.confType, "conf-type", confTypeNative, "")
+	fs.StringVar(&o.endpoint, "endpoint", "", "")
+	fs.StringVar(&o.endpoint, "e", "", "")
+	fs.BoolVar(&o.tableOff, "table-off", false, "")
+	fs.IntVar(&o.mtu, "mtu", 0, "")
+	fs.StringVar(&o.dns, "dns", "", "")
+	fs.BoolVar(&o.noDNS, "no-dns", false, "")
+	strFlag(fs, &o.proto, protoWG, "p", "proto")
+	fs.StringVar(&masqueSNI, "masque-sni", masqueDefaultSNI, "")
+	o.i1Explicit = false
+	o.perSubnet = 1
 }
 
 func setupSocksFlags(fs *flag.FlagSet, o *options) {
@@ -340,10 +411,15 @@ func setupSocksFlags(fs *flag.FlagSet, o *options) {
 	intFlag(fs, &o.port, defaultSocksPort, "P", "port")
 	strFlag(fs, &o.proto, protoWG, "p", "proto")
 	addAWGFlags(fs, o)
+	addAWG31Flags(fs)
 	fs.StringVar(&masqueSNI, "masque-sni", masqueDefaultSNI, "")
 	fs.IntVar(&masqueAttempts, "masque-attempts", masqueDefaultAttempts, "")
 	fs.StringVar(&o.through, "through", "", "")
 	fs.StringVar(&o.innerProto, "inner-proto", protoWG, "")
+	// A SOCKS check must reproduce the tested tunnel, including its MTU and
+	// resolvers, otherwise it can fail on an endpoint the scan found working.
+	fs.IntVar(&o.mtu, "mtu", 0, "")
+	fs.StringVar(&o.dns, "dns", "", "")
 	o.perSubnet = 1
 }
 
@@ -366,6 +442,14 @@ func applyCommonFlags(fs *flag.FlagSet, o *options) {
 	if awgI1 == i1Keyword {
 		awgI1 = ""
 	}
+	if o.i1 != "" {
+		if o.i1 == i1Keyword {
+			awgI1 = ""
+		} else {
+			awgI1 = o.i1
+		}
+		o.i1Explicit = true
+	}
 	// One invariant for everything downstream: pings is the burst length and
 	// tunPingCheck is "burst at all", so -tun-ping-count alone turns the measurement on rather than
 	// silently measuring nothing.
@@ -386,13 +470,12 @@ func applyCommonFlags(fs *flag.FlagSet, o *options) {
 		fmt.Fprintln(os.Stderr, "-port must be between 1 and 65535")
 		os.Exit(2)
 	}
-	// Same shape as -tun-ping-count implying -tun-ping: a filter on a measurement
-	// nobody took would silently drop every endpoint.
+	// A Telegram filter on a measurement nobody took would drop everything.
 	if o.tgOnly {
 		o.tg = true
 	}
 	if o.genJunk {
-		if o.proto != protoAWG {
+		if !isAWGName(o.proto) {
 			fmt.Fprintln(os.Stderr, "-gen-junk needs AmneziaWG: use -proto awg")
 			os.Exit(2)
 		}
@@ -400,6 +483,7 @@ func applyCommonFlags(fs *flag.FlagSet, o *options) {
 	}
 	applyGenI1(fs, o)
 	validateJunkParams()
+	validateAWG31(fs, *o)
 	validateMTU(*o)
 	validateConfType(*o)
 	validateSweepPorts(*o)
@@ -426,8 +510,8 @@ func validateThrough(fs *flag.FlagSet, o options) {
 		return
 	}
 	for _, f := range []struct{ name, value string }{{"-proto", o.proto}, {"-inner-proto", o.innerProto}} {
-		if f.value != protoWG && f.value != protoAWG {
-			fmt.Fprintf(os.Stderr, "-through nests two WireGuard tunnels: %s must be %s or %s, not %q\n", f.name, protoWG, protoAWG, f.value)
+		if f.value != protoWG && !isAWGName(f.value) {
+			fmt.Fprintf(os.Stderr, "-through nests two WireGuard tunnels: %s must be %s, %s or %s, not %q\n", f.name, protoWG, protoAWG, protoAWG31, f.value)
 			os.Exit(2)
 		}
 	}
@@ -437,8 +521,10 @@ func validateThrough(fs *flag.FlagSet, o options) {
 	}
 }
 
-// Every inner tunnel shares the one outer netstack, and that is the
-// bottleneck: parallel workers just tear each other down.
+// Every inner tunnel shares the one outer device and its one netstack, and that
+// is the bottleneck: measured on the same 28 endpoints, 28/28 worked at 1 worker,
+// 12/28 at 3 and 3/28 at the usual 10, the rest reported as torn down. An
+// explicit -jt still wins - the user may be nesting through a fatter path.
 const nestedTunnelJobs = 1
 
 func applyNestedJobs(fs *flag.FlagSet, o *options) {
@@ -498,6 +584,14 @@ func splitList(value, flagName string) []string {
 func applyGenI1(fs *flag.FlagSet, o *options) {
 	explicit := explicitFlags(fs)
 	o.i1Explicit = explicit["i1"] || o.genI1 != ""
+	if o.autoI1 && !isAWGName(o.proto) {
+		fmt.Fprintln(os.Stderr, "-auto-i1 needs AmneziaWG")
+		os.Exit(2)
+	}
+	if o.autoI1 && o.through != "" {
+		fmt.Fprintln(os.Stderr, "-auto-i1 does not support -through (WARP-in-WARP)")
+		os.Exit(2)
+	}
 
 	if o.genI1 == "" {
 		if explicit["i1-sni"] {
@@ -506,7 +600,7 @@ func applyGenI1(fs *flag.FlagSet, o *options) {
 		}
 		return
 	}
-	if o.proto != protoAWG {
+	if !isAWGName(o.proto) {
 		fmt.Fprintln(os.Stderr, "-gen-i1 needs AmneziaWG: use -proto awg")
 		os.Exit(2)
 	}
@@ -558,6 +652,27 @@ func validateJunkParams() {
 	}
 }
 
+func validateAWG31(fs *flag.FlagSet, o options) {
+	uses := o.proto == protoAWG31 || o.innerProto == protoAWG31
+	explicit := explicitFlags(fs)
+	for _, s := range awg31Specs() {
+		if explicit[s.long] && !uses {
+			fmt.Fprintf(os.Stderr, "-%s is an AmneziaWG 3.1 parameter: use -proto %s\n", s.long, protoAWG31)
+			os.Exit(2)
+		}
+	}
+	for _, p := range awg31Ranges {
+		if p.value == "" {
+			continue
+		}
+		var r device.UintRange
+		if err := r.FromString(p.value); err != nil {
+			fmt.Fprintf(os.Stderr, "-%s %q must be N or MIN-MAX: %v\n", p.flag, p.value, err)
+			os.Exit(2)
+		}
+	}
+}
+
 func validateMTU(o options) {
 	if o.mtu == 0 {
 		return
@@ -573,6 +688,14 @@ func validateMTU(o options) {
 func rejectBestConfStdout(o options) {
 	if o.best && o.conf == confStdout {
 		fmt.Fprintln(os.Stderr, "-best and -conf - both write to stdout: use one or the other")
+		os.Exit(2)
+	}
+	if (o.jsonOut || o.streamJSON) && (o.best || o.conf == confStdout) {
+		fmt.Fprintln(os.Stderr, "-json/-stream-json writes to stdout: cannot combine with -best or -conf -")
+		os.Exit(2)
+	}
+	if o.jsonOut && o.streamJSON {
+		fmt.Fprintln(os.Stderr, "-json and -stream-json: use one or the other")
 		os.Exit(2)
 	}
 }
@@ -640,7 +763,7 @@ func validateConfType(o options) {
 		fmt.Fprintf(os.Stderr, "-conf-type %q must be one of %s\n", o.confType, strings.Join(confTypes, ", "))
 		os.Exit(2)
 	}
-	if o.conf == "" && o.confType != confTypeNative {
+	if o.conf == "" && o.confType != confTypeNative && os.Args[1] != "render-config" {
 		fmt.Fprintln(os.Stderr, "-conf-type needs -conf FILE")
 		os.Exit(2)
 	}

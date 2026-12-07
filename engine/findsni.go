@@ -72,6 +72,9 @@ func runFindSNI(ctx context.Context, opts options, run protoRun, ips []netip.Add
 			break
 		}
 		if err != nil {
+			if opts.jsonOut {
+				continue
+			}
 			fmt.Fprintln(os.Stderr, errPal.fail(fmt.Sprintf("%s: %v", sni, err)))
 			continue
 		}
@@ -80,7 +83,7 @@ func runFindSNI(ctx context.Context, opts options, run protoRun, ips []netip.Add
 		if c.meets(opts.threshold) {
 			fmt.Fprintln(os.Stderr, errPal.ok(c.String()))
 			fmt.Fprintln(os.Stderr)
-			return reportSNI(run, c, true)
+			return reportSNI(opts, run, c, true)
 		}
 		fmt.Fprintln(os.Stderr, errPal.dim(c.String()))
 		fmt.Fprintln(os.Stderr)
@@ -90,10 +93,13 @@ func runFindSNI(ctx context.Context, opts options, run protoRun, ips []netip.Add
 	}
 
 	if best.total == 0 {
+		if opts.jsonOut {
+			return emitJSON(foundSNI{Complete: false, SNI: sniProfile{Protocol: run.name}})
+		}
 		fmt.Fprintln(os.Stderr, errPal.dim("No SNI finished a scan - nothing to report."))
 		return nil
 	}
-	return reportSNI(run, best, false)
+	return reportSNI(opts, run, best, false)
 }
 
 func scoreSNI(sni string, ph phaseResult) sniCandidate {
@@ -107,7 +113,18 @@ func scoreSNI(sni string, ph phaseResult) sniCandidate {
 	return c
 }
 
-func reportSNI(run protoRun, c sniCandidate, complete bool) error {
+func reportSNI(opts options, run protoRun, c sniCandidate, complete bool) error {
+	if opts.jsonOut {
+		return emitJSON(foundSNI{
+			Complete: complete,
+			SNI: sniProfile{
+				SNI:      c.sni,
+				Working:  c.working,
+				Total:    c.total,
+				Protocol: run.name,
+			},
+		})
+	}
 	fmt.Fprintln(os.Stderr)
 	if complete {
 		fmt.Fprintln(os.Stderr, errPal.ok("Good enough: "+c.String()))

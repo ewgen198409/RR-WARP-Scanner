@@ -108,6 +108,19 @@ func renderIface(o options, endpoint string, run protoRun) string {
 			fmt.Fprintf(&b, "I1 = %s\n", awgI1)
 		}
 	}
+	if run.isAWG31() {
+		for _, p := range awg31Ranges {
+			if p.value != "" {
+				fmt.Fprintf(&b, "%s = %s\n", p.conf, p.value)
+			}
+		}
+		if awgDisableCookies {
+			fmt.Fprintf(&b, "DisableCookies = on\n")
+		}
+		if awgRandomTrailers {
+			fmt.Fprintf(&b, "RandomTrailers = on\n")
+		}
+	}
 
 	fmt.Fprintf(&b, "\n[Peer]\n")
 	fmt.Fprintf(&b, "PublicKey = %s\n", warpPublicKey)
@@ -146,9 +159,22 @@ func renderConfFor(o options, endpoint string, run protoRun) ([]byte, error) {
 		return renderMihomoConf(o, endpoint, run)
 	}
 	if run.isMASQUE() {
+		if o.confType == confTypeAmneziaVPN {
+			return nil, fmt.Errorf("AmneziaVPN does not accept MASQUE configs")
+		}
 		return renderMasqueConf(endpoint, run.isH2())
 	}
-	return []byte(renderConf(o, endpoint, run)), nil
+	native := []byte(renderConf(o, endpoint, run))
+	if o.confType == confTypeAmneziaVPN {
+		if outer != nil {
+			return nil, fmt.Errorf("AmneziaVPN cannot express a WARP-in-WARP chain")
+		}
+		if !supportedAmneziaDNS(confDNSList(o)) {
+			return nil, fmt.Errorf("AmneziaVPN needs one or two IPv4 DNS resolvers")
+		}
+		return encodeAmneziaVPN(string(native), run.isAWG())
+	}
+	return native, nil
 }
 
 const (
@@ -157,7 +183,7 @@ const (
 	confTypeMihomoJSON = "mihomo-json"
 )
 
-var confTypes = []string{confTypeNative, confTypeMihomo, confTypeMihomoJSON}
+var confTypes = []string{confTypeNative, confTypeMihomo, confTypeMihomoJSON, confTypeAmneziaVPN}
 
 func isMihomo(confType string) bool {
 	return confType == confTypeMihomo || confType == confTypeMihomoJSON
@@ -217,7 +243,7 @@ func mihomoAddr(v4, v6 string, ipv6 bool) kv {
 // already picked the single best one, and the name would go stale on the next scan.
 func mihomoName(run protoRun) string {
 	switch run.kind {
-	case kindAWG:
+	case kindAWG, kindAWG31:
 		return "AWG WARP"
 	case kindMASQUE:
 		return "MASQUE H3 WARP"
@@ -467,12 +493,30 @@ func mihomoPeer(run protoRun, ipv6 bool, host string, port int) ([]kv, error) {
 		return p, nil
 	}
 
-	awg := []kv{{"jc", awgJc}, {"jmin", awgJmin}, {"jmax", awgJmax}, {"s1", 0}, {"s2", 0}}
+	var awg []kv
+	// mihomo runs the legacy AmneziaWG engine unless version is 3.
+	if run.isAWG31() {
+		awg = append(awg, kv{"version", 3})
+	}
+	awg = append(awg, kv{"jc", awgJc}, kv{"jmin", awgJmin}, kv{"jmax", awgJmax}, kv{"s1", 0}, kv{"s2", 0})
 	for i, h := range []int{1, 2, 3, 4} {
 		awg = append(awg, kv{fmt.Sprintf("h%d", i+1), h})
 	}
 	if awgI1 != "" {
 		awg = append(awg, kv{"i1", awgI1})
+	}
+	if run.isAWG31() {
+		for _, r := range awg31Ranges {
+			if r.value != "" {
+				awg = append(awg, kv{r.mihomo, r.value})
+			}
+		}
+		if awgDisableCookies {
+			awg = append(awg, kv{"disable-cookies", true})
+		}
+		if awgRandomTrailers {
+			awg = append(awg, kv{"random-trailers", true})
+		}
 	}
 	return append(p, kv{"amnezia-wg-option", awg}), nil
 }

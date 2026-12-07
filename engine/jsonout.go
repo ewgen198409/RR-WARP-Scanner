@@ -10,7 +10,7 @@ import (
 // report.go are for humans; the LuCI page needs stable field names instead of
 // fixed-width columns it would have to parse with a regex.
 
-type jsonEndpoint struct {
+type luciJSONEndpoint struct {
 	Endpoint  string `json:"endpoint"`
 	IP        string `json:"ip"`
 	Node      string `json:"node"`
@@ -24,6 +24,7 @@ type jsonEndpoint struct {
 	// throughput", which is why speed_measured carries the distinction.
 	SpeedMbps     float64 `json:"speed_mbps"`
 	SpeedMeasured bool    `json:"speed_measured"`
+	Probed        bool    `json:"probed"`
 	Torn          bool    `json:"torn"`
 	TGSeen        bool    `json:"tg_seen"`
 	TGOK          bool    `json:"tg_ok"`
@@ -33,29 +34,114 @@ type jsonEndpoint struct {
 	Measured      bool    `json:"measured"`
 }
 
-type jsonReport struct {
-	Working   int            `json:"working"`
-	Probed    int            `json:"probed"`
-	TGOK      int            `json:"tg_working"`
-	TGTotal   int            `json:"tg_total"`
-	Error     string         `json:"error,omitempty"`
-	Endpoints []jsonEndpoint `json:"endpoints"`
+type luciJSONConf struct {
+	Proto string `json:"proto"`
+	// MASQUE has no .conf: the exported file is usque's config.json, and the
+	// SNI is what let the tunnel through. Record it so an export reproduces the
+	// tested run instead of falling back to the client's default.
+	MASQUESNI      string `json:"masque_sni,omitempty"`
+	JC             int    `json:"jc"`
+	JMin           int    `json:"jmin"`
+	JMax           int    `json:"jmax"`
+	I1             string `json:"i1"`
+	AWG31Padding   string `json:"awg31_padding,omitempty"`
+	AWG31Rekey     string `json:"awg31_rekey_after,omitempty"`
+	AWG31RekeyTO   string `json:"awg31_rekey_timeout,omitempty"`
+	AWG31Reject    string `json:"awg31_reject_after,omitempty"`
+	AWG31KeepTO    string `json:"awg31_keepalive_timeout,omitempty"`
+	AWG31MaxHS     string `json:"awg31_max_handshakes,omitempty"`
+	DisableCookies bool   `json:"disable_cookies,omitempty"`
+	RandomTrailers bool   `json:"random_trailers,omitempty"`
+	// The rest of the interface, so LuCI can export exactly what the run used
+	// instead of guessing from the current form. IPv6 in particular changes
+	// Address and AllowedIPs.
+	Address    string `json:"address,omitempty"`
+	DNS        string `json:"dns,omitempty"`
+	MTU        int    `json:"mtu,omitempty"`
+	Keepalive  int    `json:"keepalive,omitempty"`
+	AllowedIPs string `json:"allowed_ips,omitempty"`
 }
 
-func jsonFromPhase(ph phaseResult) jsonReport {
-	rep := jsonReport{
+type luciJSONReport struct {
+	Working   int                `json:"working"`
+	Probed    int                `json:"probed"`
+	TGOK      int                `json:"tg_working"`
+	TGTotal   int                `json:"tg_total"`
+	Error     string             `json:"error,omitempty"`
+	Conf      *luciJSONConf      `json:"conf,omitempty"`
+	Endpoints []luciJSONEndpoint `json:"endpoints"`
+}
+
+// confFromRun reports the exact protocol and obfuscation the tunnel was built
+// with. The engine randomises Jc/Jmin/Jmax and, with -gen-i1, I1 itself; an
+// exported .conf has to carry those generated values, not the form defaults, or
+// it describes a tunnel that was never tested. The protocol is always recorded,
+// even for wg/masque, so LuCI never builds an AWG config for a plain run.
+func confFromRun(run protoRun, o options) *luciJSONConf {
+	c := &luciJSONConf{Proto: run.name}
+	if o.ipv6 {
+		c.Address = warpAddressV6 + "/128"
+	} else {
+		c.Address = warpAddress + "/32"
+	}
+	c.DNS = confDNS(o)
+	c.MTU = o.mtu
+	c.Keepalive = keepalive
+	c.AllowedIPs = allowedIPs(o.ipv6)
+	if run.isMASQUE() {
+		c.MASQUESNI = masqueSNI
+		return c
+	}
+	if !run.isAWG() {
+		return c
+	}
+	c.JC = awgJc
+	c.JMin = awgJmin
+	c.JMax = awgJmax
+	c.I1 = awgI1
+	if run.isAWG31() {
+		for _, p := range awg31Ranges {
+			switch p.uapi {
+			case "content_padding_addition":
+				c.AWG31Padding = p.value
+			case "rekey_after_time":
+				c.AWG31Rekey = p.value
+			case "rekey_timeout":
+				c.AWG31RekeyTO = p.value
+			case "reject_after_time":
+				c.AWG31Reject = p.value
+			case "keepalive_timeout":
+				c.AWG31KeepTO = p.value
+			case "max_handshake_attempts":
+				c.AWG31MaxHS = p.value
+			}
+		}
+		c.DisableCookies = awgDisableCookies
+		c.RandomTrailers = awgRandomTrailers
+	}
+	return c
+}
+
+func jsonFromPhase(ph phaseResult) luciJSONReport {
+	return jsonFromPhaseOpts(ph, options{})
+}
+
+// jsonFromPhaseOpts is the variant used by scan: it carries the run's actual
+// interface options into the exported conf block.
+func jsonFromPhaseOpts(ph phaseResult, o options) luciJSONReport {
+	rep := luciJSONReport{
 		Probed:    len(ph.results),
-		Endpoints: make([]jsonEndpoint, 0, len(ph.results)),
+		Conf:      confFromRun(ph.run, o),
+		Endpoints: make([]luciJSONEndpoint, 0, len(ph.results)),
 	}
 	if len(telegramDCs) > 0 {
 		rep.TGTotal = len(telegramDCs)
 	}
 	for _, r := range ph.results {
-		if !r.ok {
-			continue
+		if r.ok {
+			rep.Working++
 		}
-		rep.Working++
-		e := jsonEndpoint{
+		e := luciJSONEndpoint{
 			Endpoint:  r.endpoint,
 			IP:        r.ip.String(),
 			Node:      r.exit.colo,
@@ -68,7 +154,8 @@ func jsonFromPhase(ph phaseResult) jsonReport {
 			// otherwise so the UI can tell "0 Mbit" from "not tested".
 			SpeedMbps:     r.speed,
 			SpeedMeasured: r.speed > 0,
-			Torn:          !r.durable,
+			Probed:        r.ok,
+			Torn:          r.ok && !r.durable,
 			TGSeen:        r.tgSeen,
 			TGOK:          r.tgOK,
 			TGRTTMs:       ms(r.tg),
@@ -76,7 +163,7 @@ func jsonFromPhase(ph phaseResult) jsonReport {
 			TGTotal:       len(telegramDCs),
 			Measured:      r.measured,
 		}
-		if e.TGOK {
+		if e.TGOK && e.TGSeen {
 			rep.TGOK++
 		}
 		rep.Endpoints = append(rep.Endpoints, e)
@@ -102,12 +189,12 @@ func popcount8(v uint8) int {
 	return n
 }
 
-func writeJSON(w io.Writer, rep jsonReport) error {
+func writeJSON(w io.Writer, rep luciJSONReport) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(rep)
 }
 
 func writeJSONError(w io.Writer, msg string) error {
-	return writeJSON(w, jsonReport{Error: msg, Endpoints: []jsonEndpoint{}})
+	return writeJSON(w, luciJSONReport{Error: msg, Endpoints: []luciJSONEndpoint{}})
 }
