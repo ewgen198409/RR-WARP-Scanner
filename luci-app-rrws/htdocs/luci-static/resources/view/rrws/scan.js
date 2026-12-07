@@ -832,8 +832,10 @@ return view.extend({
 			if (self.toolBarEl) self.toolBarEl.style.display = '';
 			if (self.toolLogEl && st && st.log) {
 				self.toolLogEl.style.display = '';
-				self.toolLogEl.textContent = st.log;
-				self.toolLogEl.scrollTop = self.toolLogEl.scrollHeight;
+				// The full log lives on the router. Show only the last few lines
+				// here — the current attempt and probe count are what matters.
+				var lines = st.log.split('\n');
+				self.toolLogEl.textContent = lines.slice(-10).join('\n');
 			}
 		};
 		var hideTool = function() {
@@ -892,13 +894,13 @@ return view.extend({
 							ui.addNotification(null, E('p', {}, 'MASQUE SNI: ' + data.sni.sni + ' (' +
 								data.sni.protocol + '). Параметр сохранён.'), 'info');
 						})();
-					// A crashed engine leaves no JSON at all. Show the tail of the
-					// log as an error instead of silently ending the poll.
+					// A successful search already has a short notification above.
+					// Dumping the whole engine log as a second popup added nothing
+					// but noise. Only a crashed run (no JSON at all) needs the
+					// tail of the log to explain what went wrong.
 					if (!data && r && r.log && r.log.trim()) {
-						var tail = r.log.slice(-2000);
-						ui.addNotification(null, E('pre', { style: 'max-height:240px;overflow:auto' }, tail), 'error');
-					} else if (r && r.log) {
-						ui.addNotification(null, E('pre', { style: 'max-height:240px;overflow:auto' }, r.log), 'info');
+						var tail = r.log.slice(-1200);
+						ui.addNotification(null, E('pre', { style: 'max-height:200px;overflow:auto' }, tail), 'error');
 					}
 				});
 			});
