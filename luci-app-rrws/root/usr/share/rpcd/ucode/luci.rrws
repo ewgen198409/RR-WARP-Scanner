@@ -100,11 +100,13 @@ const SAMPLE_MAX = 256;
 const DEFAULTS = {
 	// The three scan types match the Android app's segmented control.
 	preset: 'standard',
+	// Android defaults: 2 s, 10 workers, 5 addresses per subnet, AWG 3.1 and
+	// Telegram checks off until the user asks for them.
 	hosts: 500,
-	timeout: 3,
-	jobs: 64,
-	sample: 25,
-	proto: 'awg',
+	timeout: 2,
+	jobs: 10,
+	sample: 5,
+	proto: 'awg31',
 	awg31_padding: '',
 	awg31_rekey_after: '',
 	awg31_rekey_timeout: '',
@@ -116,21 +118,21 @@ const DEFAULTS = {
 	awg31_disable_cookies: 0, awg31_random_trailers: 1,
 	mtu: 0, dns: '', best_by: 'ping', sweep_ports: '',
 	ping_target: '', custom_target: '',
-	tg: 1,
+	tg: 0,
 	// Off by default: -tg already puts Telegram-capable endpoints first, and
 	// hiding the rest is a deliberate narrowing, not a sensible default.
 	tg_only: 0,
-	tun_ping: 1,
+	// Standard starts without the in-tunnel echo burst, as in Android.
+	tun_ping: 0,
 	// Durability burst length, in echoes. The engine's own default is 10; raising
 	// it makes the DPI check stricter (a tunnel torn down late is then caught),
 	// at the cost of two seconds per ten echoes, per endpoint.
 	tun_ping_count: 10,
-	stable_only: 1,
+	// Android shows torn and failed rows; no default narrowing or exclusion.
+	stable_only: 0,
 	port: 0,
 	exclude: [],
-	// DME (Moscow) is DPI-filtered on RU provider networks and is the node
-	// people exclude most often, so it starts excluded.
-	exclude_nodes: ['DME'],
+	exclude_nodes: [],
 	include_nodes: [],
 	include_countries: [],
 	exclude_countries: [],
@@ -475,7 +477,7 @@ function save_opts(req) {
 
 	if (a.preset != null) {
 		const p = trim_or(a.preset, '');
-		merged.preset = (p == 'standard' || p == 'durable' || p == 'full') ? p : 'standard';
+		merged.preset = (p == 'standard' || p == 'durable' || p == 'full' || p == 'custom') ? p : 'standard';
 	}
 	if (a.hosts != null) merged.hosts = clamp(to_int(a.hosts, DEFAULTS.hosts), 1, HOSTS_MAX);
 	if (a.timeout != null) merged.timeout = clamp(to_int(a.timeout, DEFAULTS.timeout), 1, TIMEOUT_MAX);
@@ -602,39 +604,44 @@ function build_scan_args(s) {
 	push(args, '--json');
 	push(args, '--progress', PROGRESS);
 
-	// Passed as-is: the engine owns the protocol choice and the scale.
+	// The scan type owns these three fields, exactly like Android's resolver.
+	// A manually edited field is stored as preset "custom", so nothing is
+	// silently overridden in that case.
+	let sample = max(1, to_int(s.sample, DEFAULTS.sample));
+	let full = s.full ? 1 : 0;
+	let tunPing = s.tun_ping ? 1 : 0;
+	let pings = to_int(s.tun_ping_count, 10);
+	if (s.preset == 'standard') { sample = 5; full = 0; tunPing = 0; }
+	else if (s.preset == 'durable') { sample = 5; full = 0; tunPing = 1; pings = 10; }
+	else if (s.preset == 'full') { full = 1; tunPing = 1; pings = 10; }
+
 	push(args, '-p', s.proto);
-	if (s.tun_ping) push(args, '-P');
-	// -tg-only implies -tg in the engine itself, so passing both is harmless and
-	// keeps the scan's own log honest about what was asked for.
+	if (tunPing) {
+		push(args, '-P');
+		if (pings != 10) push(args, '--tun-ping-count', '' + pings);
+	}
+	// Android ranks Telegram-capable endpoints with --tg; it never hides rows.
 	if (s.tg) push(args, '--tg');
-	if (s.tg_only) push(args, '--tg-only');
-	// Only meaningful with -P, and only when it differs from the engine default:
-	// sending the default back would be noise in the log.
-	if (s.tun_ping && to_int(s.tun_ping_count, 10) != 10)
-		push(args, '--tun-ping-count', '' + to_int(s.tun_ping_count, 10));
-	// The engine's -n counts addresses PER SUBNET, so the value passes as-is.
-	if (s.full) push(args, '-f');
-	else push(args, '-n', '' + max(1, to_int(s.sample, DEFAULTS.sample)));
+	if (full) push(args, '-f');
+	else push(args, '-n', '' + sample);
 	push(args, '-t', '' + s.timeout);
 	push(args, '-jt', '' + s.jobs);
-	if (s.port) push(args, '--port', '' + s.port);
+	// A port sweep and a pinned port contradict each other; sweeping wins, as
+	// in the Android form.
 	if (s.sweep_ports) push(args, '--sweep-ports', s.sweep_ports);
+	else if (s.port) push(args, '--port', '' + s.port);
+	// One target only: Android has no subnet-exclusion rewrite.
 	if (s.custom_target) push(args, '--target', s.custom_target);
 	if (s.ipv6) push(args, '-6');
 	if (s.mtu) push(args, '--mtu', '' + s.mtu);
 	if (s.dns) push(args, '--dns', s.dns);
-	if (s.ping_target) push(args, '--ping-target', s.ping_target);
+	// -ping-target needs -P; saving it with the probe off used to abort the run.
+	if (tunPing && s.ping_target) push(args, '--ping-target', s.ping_target);
 	if (s.best_by && s.best_by != 'ping') push(args, '--best-by', s.best_by);
 	if (s.masque_sni) push(args, '--masque-sni', s.masque_sni);
 	if (s.masque_attempts) push(args, '--masque-attempts', '' + s.masque_attempts);
-	if (s.speed) {
-		push(args, '--speed');
-		// Without a cap the engine measures every endpoint the tables pick,
-		// which on a full pool is dozens of multi-second downloads while the
-		// user waits on the page.
-		if (s.speed_top > 0) push(args, '--speed-top', '' + s.speed_top);
-	}
+	// Android has no cap: measure every endpoint the tables pick.
+	if (s.speed) push(args, '--speed');
 
 	// node/country filters
 	if (length(s.include_nodes)) push(args, '--node', join_list(s.include_nodes, ','));
@@ -647,36 +654,20 @@ function build_scan_args(s) {
 	// -gen-i1 and an explicit -i1 describe the same init packet and the engine
 	// rejects the pair. A concrete I1 (typed or returned by find-junk) wins;
 	// auto-I1 only makes sense when no concrete packet was chosen.
-	if (awg && s.gen_i1 && !s.i1) push(args, '--gen-i1', s.gen_i1);
+	// Auto-I1 walks the built-in profiles, as in Android: it wins over a
+	// generated profile rather than adding another candidate ahead of them.
+	if (awg && s.auto_i1 && !s.i1) {
+		push(args, '--auto-i1');
+	} else if (awg && s.gen_i1 && !s.i1) {
+		push(args, '--gen-i1', s.gen_i1);
+		if (s.i1_sni) push(args, '--i1-sni', s.i1_sni);
+	}
 	if (awg && s.i1) push(args, '--i1', s.i1);
-	if (awg && s.auto_i1 && !s.i1) push(args, '--auto-i1');
-	if (awg && s.i1_sni && s.gen_i1) push(args, '--i1-sni', s.i1_sni);
 	if (awg && s.jc != null) push(args, '-jc', '' + s.jc);
 	if (awg && s.jmin != null) push(args, '-jmin', '' + s.jmin);
 	if (awg && s.jmax != null) push(args, '-jmax', '' + s.jmax);
-	if (s.proto == 'awg31') {
-		if (s.awg31_disable_cookies) push(args, '--disable-cookies');
-		if (s.awg31_random_trailers === 0) push(args, '--random-trailers=false');
-		const awg31keys = ['awg31_padding', 'awg31_rekey_after', 'awg31_rekey_timeout',
-		                   'awg31_reject_after', 'awg31_keepalive_timeout', 'awg31_max_handshakes'];
-		const awg31flags = {
-			awg31_padding: '--padding',
-			awg31_rekey_after: '--rekey-after',
-			awg31_rekey_timeout: '--rekey-timeout',
-			awg31_reject_after: '--reject-after',
-			awg31_keepalive_timeout: '--keepalive-timeout',
-			awg31_max_handshakes: '--max-handshakes'
-		};
-		for (let i = 0; i < length(awg31keys); i++) {
-			let key = awg31keys[i];
-			if (s[key]) push(args, awg31flags[key], s[key]);
-		}
-	}
-
-	// The engine has no subnet-exclude flag, so the UI subtracts them from the
-	// pool list and passes the remainder as explicit --target.
-	const targets = targets_from_excludes(s.exclude);
-	if (targets != null) push(args, '--target', targets);
+	// AWG 3.1 range flags are not exposed by the Android app: the engine's safe
+	// defaults (16-128 padding, random trailers) are what the app tests with.
 
 	return args;
 }
@@ -695,13 +686,15 @@ function run_tool(req, kind) {
 	writefile(TOOL_LOG, '');
 	const s = get_settings();
 	let proto = kind == 'find-sni' ? (s.masque_proto || 'masque') : 'awg';
+	// Android's tool defaults are fixed, not inherited from the scan form.
+	let jobs = kind == 'find-junk' ? 10 : s.jobs;
 	let args = [kind, '-a', ACCOUNT, '--plain', '--json',
-		'-t', '' + s.timeout, '-jt', '' + s.jobs];
+		'-t', '' + s.timeout, '-jt', '' + jobs];
 	// find-junk is AmneziaWG-only and fixes its protocol in code; it has no -p.
 	if (kind == 'find-sni') push(args, '-p', proto);
 	// find-sni has a fixed one-address-per-subnet sample and does not register
-	// -n at all; sending it would abort the command before it starts.
-	if (kind == 'find-junk') push(args, '-n', '' + max(1, s.sample));
+	// -n at all. find-junk uses Android's fixed 3 addresses per subnet.
+	if (kind == 'find-junk') push(args, '-n', '3');
 	if (s.ipv6) push(args, '-6');
 	if (s.custom_target) push(args, '--target', s.custom_target);
 	// Both subcommands register --masque-sni. Everything below is command
@@ -710,8 +703,9 @@ function run_tool(req, kind) {
 	if (s.masque_sni) push(args, '--masque-sni', s.masque_sni);
 	if (kind == 'find-junk') {
 		push(args, '--threshold', '95');
-		if (s.gen_i1 && !s.i1) push(args, '--gen-i1', s.gen_i1);
-		if (s.i1) push(args, '--i1', s.i1);
+		// Android always varies the init packet while searching for junk.
+		if (!s.i1) push(args, '--gen-i1', 'random');
+		else push(args, '--i1', s.i1);
 	} else {
 		push(args, '--threshold', '70');
 		if (s.masque_attempts) push(args, '--masque-attempts', '' + s.masque_attempts);
@@ -943,20 +937,15 @@ function scan_start(req) {
 
 	// Readable lines instead of key=value: this log exists to be read by a person
 	// diagnosing a scan, not to be parsed.
-	const targetDesc = targets_from_excludes(s.exclude);
-	const subnetCount = targetDesc ? length(split(targetDesc, ',')) : 14;
-	// Log what the engine is actually told: "full" means every address, otherwise
-	// the per-subnet sample times the number of subnets in play.
-	const perSub = s.full ? 254 : max(1, to_int(s.sample, DEFAULTS.sample));
-	rpclog('scan start', s.proto + ', ' +
-		(s.full ? 'all 254 addresses per subnet' : perSub + ' host(s) per subnet') +
-		', up to ' + (perSub * subnetCount) + ' hosts total');
-	rpclog('  targets', targetDesc ? ('subnets: ' + targetDesc) : 'full pool (14 subnets)');
+	const perSub = max(1, to_int(s.sample, DEFAULTS.sample));
+	rpclog('scan start', s.proto + ' (' + s.preset + ')',
+		s.full ? 'all 256 addresses per subnet' : perSub + ' host(s) per subnet');
+	rpclog('  targets', s.custom_target ? ('target: ' + s.custom_target) : 'full pool (14 subnets)');
 	rpclog('  options', 'jobs ' + s.jobs + ', timeout ' + s.timeout + 's, port ' +
-		(s.port > 0 ? s.port : 'auto') +
+		(s.sweep_ports ? 'sweep ' + s.sweep_ports : (s.port > 0 ? s.port : 'auto')) +
 		', telegram ' + (s.tg ? 'on' : 'off') +
 		', tun-ping ' + (s.tun_ping ? 'on' : 'off') +
-		', speed ' + (s.speed ? ('on, first ' + s.speed_top) : 'off'));
+		', speed ' + (s.speed ? 'on' : 'off'));
 	rpclog('  process', 'pid ' + (length(startedPid) ? startedPid : 'none') +
 		', state ' + (alive ? 'running' : 'FAILED TO START'));
 	rpclog('  files', 'result ' + RESULT + ', engine log ' + LOG);
@@ -1064,21 +1053,8 @@ function scan_result(req) {
 
 	let eps = d.endpoints ?? [];
 
-	// "Показывать только стабильные" was stored but never applied: the engine
-	// has no flag for it, so torn endpoints with heavy loss still reached the
-	// page. The filter belongs here - the result is already JSON by this point.
-	const s = get_settings();
-	if (s.stable_only) {
-		const keep = [];
-		for (let i = 0; i < length(eps); i++) {
-			const e = eps[i];
-			if (e.torn) continue;
-			if (to_int(e.loss_pct, 0) > 0) continue;
-			push(keep, e);
-		}
-		eps = keep;
-	}
-
+	// Android shows every tested row, including torn and failed ones. No
+	// server-side filtering here: the UI can still sort or filter by node.
 	let working = 0, tg = 0;
 	for (let i = 0; i < length(eps); i++) {
 		working++;
@@ -1109,7 +1085,7 @@ function scan_result(req) {
 		// Reported so the page can say "N hidden" instead of quietly showing
 		// fewer rows than the scan found.
 		hidden: length(d.endpoints ?? []) - length(eps),
-		stable_only: s.stable_only ? 1 : 0,
+		stable_only: 0,
 		updated: st ? st.mtime : 0,
 		saved: !hasFresh,
 		page: page,

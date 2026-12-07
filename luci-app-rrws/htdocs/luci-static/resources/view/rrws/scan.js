@@ -111,13 +111,8 @@ return view.extend({
 		// --- scan ---------------------------------------------------------
 		wrap.appendChild(this.renderScan(s, res0));
 
-		// --- log ----------------------------------------------------------
-		wrap.appendChild(this.renderLog());
-
-		// All polling goes through LuCI's own queue (L.Poll) instead of
-		// hand-rolled setTimeout chains: one serialized round per tick, and the
-		// queue is emptied when the page is left, so no timer outlives the view.
-		self.startLogAutoRefresh();
+		// Android has no separate log screen; engine diagnostics stay on the
+		// router (logread) and are not part of this page.
 		self.resumeScan();
 
 		return wrap;
@@ -133,11 +128,11 @@ return view.extend({
 
 		if (acct.registered) {
 			// Each cell is appended explicitly: E('tr', {}, td1, td2) silently
-			var cell = function(label, value, copy) {
+			var cell = function(label, value, copy, shown) {
 				var tr = E('tr', {});
 				tr.appendChild(E('td', { style: 'width:140px;color:#888;vertical-align:top' }, label));
 				var td = E('td', {});
-				var code = E('code', { style: 'word-break:break-all' }, value);
+				var code = E('code', { style: 'word-break:break-all' }, shown != null ? shown : value);
 				if (copy && value) {
 					var wrap = E('span', { style: 'display:inline-flex;align-items:center;gap:6px;max-width:100%' });
 					wrap.appendChild(code);
@@ -158,7 +153,9 @@ return view.extend({
 			var tbl = E('table', { 'class': 'table' });
 			tbl.appendChild(cell('ID', acct.id || '', true));
 			tbl.appendChild(cell('Address', acct.address || '', false));
-			tbl.appendChild(cell('PrivateKey', acct.private_key || '', true));
+			var key = acct.private_key || '';
+			tbl.appendChild(cell('PrivateKey', key, true,
+				key.length > 12 ? key.slice(0, 6) + '…' + key.slice(-6) : key));
 			sec.appendChild(tbl);
 		}
 
@@ -378,9 +375,12 @@ return view.extend({
 			{ id: 'durable', label: 'Durable',
 			  desc: 'Те же 5 адресов, но 10 эхо-пакетов в туннеле — ловит DPI-обрывы после handshake.' },
 			{ id: 'full', label: 'Full',
-			  desc: 'Все 254 адреса каждой подсети с проверкой обрывов. Самый долгий скан.' }
+			  desc: 'Все 256 адресов каждой подсети с проверкой обрывов. Самый долгий скан.' },
+			{ id: 'custom', label: 'Свой',
+			  desc: 'Используются значения полей ниже без изменений.' }
 		];
-		var preset = (s.preset === 'durable' || s.preset === 'full') ? s.preset : 'standard';
+		var preset = (s.preset === 'standard' || s.preset === 'durable' ||
+		              s.preset === 'full' || s.preset === 'custom') ? s.preset : 'standard';
 		self.scanPreset = preset;
 		var presetBox = E('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' });
 		var presetDesc = E('div', { 'class': 'text-muted', style: 'font-size:12px;margin:4px 0 10px' });
@@ -397,7 +397,7 @@ return view.extend({
 			var pings = sec.querySelector('[name="tun_ping_count"]');
 			if (pings) pings.disabled = preset === 'durable';
 			var fullChk = sec.querySelector('[name="full"]');
-			if (fullChk) fullChk.disabled = preset !== 'full';
+			if (fullChk) fullChk.disabled = (preset !== 'full' && preset !== 'custom');
 		};
 		var setVal = function(name, value) {
 			var el = sec.querySelector('[name="' + name + '"]');
@@ -408,6 +408,11 @@ return view.extend({
 		var applyPreset = function(id) {
 			preset = id;
 			self.scanPreset = id;
+			if (id === 'custom') {
+				paintPreset();
+				self.persist();
+				return;
+			}
 			// Standard: small sample, no durability. Durable: 10 echoes.
 			// Full: every address; the engine ignores -n, keep the field valid.
 			setVal('sample', id === 'full' ? 1 : 5);
@@ -459,25 +464,9 @@ return view.extend({
 		if (s.tg) tgChk.checked = true;
 		sec.appendChild(f('', chkLabel(tgChk, ' Проверять Telegram (MTProto по всем 5 ДЦ)')));
 
-		// Narrowing the result to Telegram-capable endpoints. Placed next to the
-		// probe switch because it only makes sense once the probe runs, and
-		// disabled with it, so the filter cannot be switched on against a scan
-		// that produces no Telegram data at all.
-		var tgOnlyChk = E('input', { type: 'checkbox', name: 'tg_only' });
-		if (s.tg_only) tgOnlyChk.checked = true;
-		var tgOnlyRow = f('', chkLabel(tgOnlyChk, ' Оставить только эндпоинты с рабочим Telegram'));
-		sec.appendChild(tgOnlyRow);
-
 		var tpChk = E('input', { type: 'checkbox', name: 'tun_ping' });
 		if (s.tun_ping) tpChk.checked = true;
 		sec.appendChild(f('', chkLabel(tpChk, ' Измерять задержку и потери внутри туннеля (TUN PING / LOSS)')));
-
-		// The three switches sit together and the fields they control follow, so the
-		// block reads as "switches, then the settings those switches unlock" rather
-		// than alternating between the two.
-		var stChk = E('input', { type: 'checkbox', name: 'stable_only' });
-		if (s.stable_only) stChk.checked = true;
-		sec.appendChild(f('', chkLabel(stChk, ' Отображать только стабильные (без обрывов и потерь)')));
 
 		// Burst length for the durability check. The engine sends this many echoes
 		// 200 ms apart and calls a tunnel torn if the answer stops mid-burst, so a
@@ -486,34 +475,28 @@ return view.extend({
 		var tpCountRow = num('tun_ping_count', s.tun_ping_count == null ? 10 : s.tun_ping_count,
 			5, 60, 70, 'echoes в серии, 5–60: больше ловит поздние обрывы, но дольше');
 		sec.appendChild(f('Эхо-пакетов (TUN PING)', tpCountRow));
-		sec.appendChild(f('Цель пинга внутри туннеля', E('input', {
+		var pingTargetRow = f('Цель пинга внутри туннеля', E('input', {
 			type: 'text', name: 'ping_target', value: s.ping_target || '', placeholder: 'IP или hostname'
-		})));
+		}));
+		sec.appendChild(pingTargetRow);
 		var autoI1 = E('input', { type: 'checkbox', name: 'auto_i1' });
 		autoI1.checked = !!s.auto_i1;
 		sec.appendChild(f('', chkLabel(autoI1, ' Авто-перебор I1 (только init packet)')));
 		sec.appendChild(E('div', { 'class': 'text-muted', style: 'font-size:12px;margin:-4px 0 10px 230px' },
 			'Перебирает только первый пакет. Jc/Jmin/Jmax и SNI не подбирает — для этого есть инструменты ниже.'));
 
-		// Keep the two switches honest with each other: the count is meaningless
-		// without the probe, and the filter without the probe has nothing to
-		// filter on - the engine would drop every endpoint and the run would look
-		// like it found nothing.
-		var syncTgUi = function() {
-			var on = tgChk.checked;
-			var inp = tgOnlyRow.querySelector('input');
-			if (inp) { inp.disabled = !on; inp.parentNode.style.opacity = on ? '1' : '.5'; }
-			if (!on) { if (inp) inp.checked = false; }
-		};
+		// The echo count and ping target are meaningless without the probe, and
+		// the engine rejects --ping-target on its own.
 		var syncTpUi = function() {
 			var on = tpChk.checked;
 			var inp = tpCountRow.querySelector('input');
 			if (inp) inp.disabled = !on;
 			tpCountRow.style.opacity = on ? '1' : '.5';
+			var target = pingTargetRow.querySelector('input');
+			if (target) target.disabled = !on;
+			pingTargetRow.style.opacity = on ? '1' : '.5';
 		};
-		tgChk.addEventListener('change', syncTgUi);
 		tpChk.addEventListener('change', syncTpUi);
-		syncTgUi();
 		syncTpUi();
 
 		// --- exclusions: checkbox dropdowns, not free-text IATA entry -------
@@ -539,8 +522,18 @@ return view.extend({
 			sec.appendChild(wrap);
 		};
 
-		addSection('Исключить подсети', 'Отмеченные подсети будут пропущены при сканировании.',
-			s.exclude || [], mkChoices(s.subnets || []), 'Исключить подсети...', 3, 'subnets');
+		// Android exposes country filters but not subnet exclusion: a custom
+		// target covers that need without silently overriding it.
+		var countryBox = E('div', { 'class': 'cbi-section rrws-panel' });
+		countryBox.appendChild(E('h3', {}, 'Фильтр по странам'));
+		var countryRow = E('span', {});
+		countryRow.appendChild(E('input', { type: 'text', name: 'include_countries',
+			value: (s.include_countries || []).join(', '), style: 'width:150px;max-width:100%', placeholder: 'только: DE, NL' }));
+		countryRow.appendChild(document.createTextNode('   '));
+		countryRow.appendChild(E('input', { type: 'text', name: 'exclude_countries',
+			value: (s.exclude_countries || []).join(', '), style: 'width:150px;max-width:100%', placeholder: 'исключить: RU, US' }));
+		countryBox.appendChild(f('Коды стран', countryRow));
+		sec.appendChild(countryBox);
 
 		addSection('Исключить узлы', 'Эндпоинты на отмеченных узлах будут убраны из результата. Код узла — IATA-код города, где стоит сервер Cloudflare: ARN — Стокгольм, FRA — Франкфурт, AMS — Амстердам, DME — Москва.',
 			s.exclude_nodes || [], mkChoices(s.nodes || []), 'Исключить узлы...', 4, 'excludeNodes');
@@ -578,38 +571,8 @@ return view.extend({
 			E('input', { type: 'text', name: 'i1_sni', style: 'width:280px;max-width:100%', value: s.i1_sni || '' })));
 		advBody.appendChild(f('Свой I1',
 			E('input', { type: 'text', name: 'i1', style: 'width:380px;max-width:100%', value: s.i1 || '', placeholder: '(по умолчанию — встроенный)' })));
-		var awg31Fields = [
-			['padding', 'ContentPaddingAddition', '--padding'],
-			['rekey_after', 'RekeyAfterTime', '--rekey-after'],
-			['rekey_timeout', 'RekeyTimeout', '--rekey-timeout'],
-			['reject_after', 'RejectAfterTime', '--reject-after'],
-			['keepalive_timeout', 'KeepaliveTimeout', '--keepalive-timeout'],
-			['max_handshakes', 'MaxHandshakeAttempts', '--max-handshakes']
-		];
-		var awg31Box = E('div', {});
-		awg31Box.appendChild(E('h4', {}, 'Параметры AmneziaWG 3.1'));
-		awg31Fields.forEach(function(p) {
-			awg31Box.appendChild(f(p[1], E('input', {
-				type: 'text', name: 'awg31_' + p[0],
-				value: s['awg31_' + p[0]] || '',
-				placeholder: 'по умолчанию движка'
-			})));
-		});
-		var disableCookiesChk = E('input', { type: 'checkbox', name: 'awg31_disable_cookies' });
-		disableCookiesChk.checked = !!s.awg31_disable_cookies;
-		awg31Box.appendChild(f('', chkLabel(disableCookiesChk, ' Отключить cookie-ответы')));
-		var randomTrailersChk = E('input', { type: 'checkbox', name: 'awg31_random_trailers' });
-		randomTrailersChk.checked = s.awg31_random_trailers == null ? true : !!s.awg31_random_trailers;
-		awg31Box.appendChild(f('', chkLabel(randomTrailersChk, ' Случайные trailers')));
-		var updateAwg31 = function() {
-			var on = protoSel.value === 'awg31';
-			awg31Box.style.display = on ? '' : 'none';
-			randomTrailersChk.disabled = !on;
-			disableCookiesChk.disabled = !on;
-		};
-		protoSel.addEventListener('change', updateAwg31);
-		updateAwg31();
-		advBody.appendChild(awg31Box);
+		// Android uses the engine's safe AWG 3.1 defaults and does not expose
+		// the range flags, so there is nothing to configure here.
 		var syncAWGFields = function() {
 			var on = protoSel.value === 'awg' || protoSel.value === 'awg31';
 			junkRow.style.opacity = on ? '1' : '.5';
@@ -621,7 +584,6 @@ return view.extend({
 			if (i1Input) i1Input.disabled = !on;
 			if (i1SniInput) i1SniInput.disabled = !on;
 			if (autoI1Input) autoI1Input.disabled = !on;
-			awg31Box.style.display = protoSel.value === 'awg31' ? '' : 'none';
 		};
 		protoSel.addEventListener('change', syncAWGFields);
 		syncAWGFields();
@@ -657,9 +619,6 @@ return view.extend({
 		spSection.appendChild(E('div', { style: 'margin-bottom:10px' },
 			chkLabel(spChk, 'Включить замер скорости')));
 
-		var spTopRow = num('speed_top', s.speed_top == null ? 5 : s.speed_top, 1, 40, 70,
-			'эндпоинтов из начала списка, 1–40');
-		spSection.appendChild(f('Эндпоинтов', spTopRow));
 		spSection.appendChild(f('MTU', num('mtu', s.mtu || 0, 576, 9000, 80, '0 — значение по умолчанию')));
 		spSection.appendChild(f('DNS (через запятую)', E('input', {
 			type: 'text', name: 'dns', value: s.dns || '', placeholder: 'по умолчанию Cloudflare'
@@ -672,17 +631,6 @@ return view.extend({
 		});
 		spSection.appendChild(f('Выбирать лучший по', bestBySel));
 
-		// Dimming alone was not enough: the field stayed editable and the value
-		// was still saved, so the setting looked active after switching the run
-		// off. Disable the input itself so it cannot be changed while the phase
-		// is off.
-		var syncSpeedUI = function() {
-			spTopRow.style.opacity = spChk.checked ? '1' : '.5';
-			var inp = spTopRow.querySelector('input');
-			if (inp) inp.disabled = !spChk.checked;
-		};
-		spChk.addEventListener('change', syncSpeedUI);
-		syncSpeedUI();
 		sec.appendChild(spSection);
 
 		// --- buttons ------------------------------------------------------
@@ -807,6 +755,11 @@ return view.extend({
 		sec.addEventListener('change', function(ev) {
 			var t = ev.target;
 			if (!t || !t.name) return;                    // dropdown rows have no name
+			// Editing a field owned by a scan type turns it into a custom run,
+			// so the stored preset cannot claim settings it no longer describes.
+			if (t.name === 'sample' || t.name === 'tun_ping' ||
+			    t.name === 'tun_ping_count' || t.name === 'full')
+				self.scanPreset = 'custom';
 			self.persist();
 		});
 		sec.addEventListener('blur', function(ev) {
@@ -915,9 +868,10 @@ return view.extend({
 		if (!root) return Promise.resolve();
 		var g = function(n) { var e = root.querySelector('[name="' + n + '"]'); return e ? e.value : null; };
 		var c = function(n) { var e = root.querySelector('[name="' + n + '"]'); return e ? e.checked : false; };
-		// Excluded subnets come from the ui.Dropdown widget, which keeps its own
-		// selection; there are no checkboxes to scrape any more.
-		var ex = checkListValues(dropdowns.subnets);
+		var countries = function(name) {
+			return (g(name) || '').split(',').map(function(s) { return s.trim().toUpperCase(); })
+				.filter(function(s) { return s.length > 0; });
+		};
 
 		var payload = {
 			preset: self.scanPreset || 'standard',
@@ -934,39 +888,30 @@ return view.extend({
 			masque_attempts: parseInt(g('masque_attempts'), 10) || 3,
 			custom_target: g('custom_target') || '',
 			auto_i1: c('auto_i1'),
-			awg31_disable_cookies: c('awg31_disable_cookies'),
-			awg31_random_trailers: c('awg31_random_trailers'),
 			mtu: parseInt(g('mtu'), 10) || 0,
 			dns: g('dns') || '',
 			best_by: g('best_by') || 'ping',
 			sweep_ports: g('sweep_ports') || '',
 			ping_target: g('ping_target') || '',
-			awg31_padding: g('awg31_padding') || '',
-			awg31_rekey_after: g('awg31_rekey_after') || '',
-			awg31_rekey_timeout: g('awg31_rekey_timeout') || '',
-			awg31_reject_after: g('awg31_reject_after') || '',
-			awg31_keepalive_timeout: g('awg31_keepalive_timeout') || '',
-			awg31_max_handshakes: g('awg31_max_handshakes') || '',
 			gen_i1: g('gen_i1') || '',
 			i1: g('i1') || '',
 			i1_sni: g('i1_sni') || '',
-			tg: c('tg'), tg_only: c('tg_only'),
+			tg: c('tg'),
 			tun_ping: c('tun_ping'),
 			tun_ping_count: parseInt(g('tun_ping_count'), 10) || 10,
-			stable_only: c('stable_only'),
 			full: c('full'), ipv6: c('ipv6'), speed: c('speed'),
-			speed_top: parseInt(g('speed_top'), 10) || 5,
-			exclude: ex,
 			exclude_nodes: checkListValues(dropdowns.excludeNodes),
 			include_nodes: checkListValues(dropdowns.includeNodes),
+			include_countries: countries('include_countries'),
+			exclude_countries: countries('exclude_countries'),
 		};
 		// A silently-empty payload here means the widget registry was not filled:
 		// log it so a future regression is visible instead of looking like a
 		// successful save.
 		// Empty exclusion lists are a perfectly valid user choice. Only warn
 		// when the dropdown widgets were never registered at all.
-		if (window.console && (!dropdowns.subnets || !dropdowns.excludeNodes))
-			console.warn('rrws: saving before the exclusion widgets were created', payload);
+		if (window.console && (!dropdowns.excludeNodes || !dropdowns.includeNodes))
+			console.warn('rrws: saving before the node widgets were created', payload);
 		return callSaveSettings(payload);
 	},
 

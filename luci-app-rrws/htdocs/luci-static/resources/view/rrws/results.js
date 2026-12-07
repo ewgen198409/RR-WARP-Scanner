@@ -93,7 +93,8 @@ function renderResults(view, res) {
 	if (!box) return;
 	while (box.firstChild) box.removeChild(box.firstChild);
 
-	var list = ((res && res.endpoints) || []).filter(function(r) { return r.probed !== false; });
+	// Android shows every tested row: working, torn and failed alike.
+	var list = (res && res.endpoints) || [];
 	var head = E('div', { style: 'display:flex;justify-content:space-between;align-items:center;margin:10px 0;gap:8px' });
 	var title = 'Найдено: ' + (res && res.working || 0) +
 		(res && res.tg_working ? ' (с Telegram: ' + res.tg_working + ')' : '') + '.';
@@ -118,13 +119,9 @@ function renderResults(view, res) {
 	// Collapse control lives with the title so it stays reachable when the
 	// list is long; the button label says what the click will do.
 	var left = E('div', { style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap' });
-	var toggleBtn = E('button', {
-		'class': 'btn cbi-button',
-		style: 'font-size:12px;padding:2px 8px',
-		title: 'Свернуть или развернуть список результатов'
-	}, 'Свернуть');
-	left.appendChild(toggleBtn);
 	left.appendChild(E('div', { style: 'font-weight:600' }, title));
+	if (res && res.error_text)
+		left.appendChild(E('div', { style: 'color:#dc2626;font-size:12px' }, res.error_text));
 	if (nodeList.length) {
 		var nodesRow = E('div', { style: 'font-size:13px;display:flex;align-items:center;gap:6px;flex-wrap:wrap',
 			title: 'Нажмите на узел, чтобы оставить только его эндпоинты; повторное нажатие снимает фильтр' });
@@ -178,7 +175,12 @@ function renderResults(view, res) {
 		actions.appendChild(txtBtn);
 		var jsonBtn = E('button', { 'class': 'btn cbi-button' }, 'Отчёт .json');
 		jsonBtn.addEventListener('click', function() {
-			downloadText(JSON.stringify(res, null, 2), 'application/json', 'rrws-report.json');
+			// Android wraps the report with the options it was produced by, so
+			// the file can be imported and replayed later.
+			rrwsRpc.callGetSettings().then(function(settings) {
+				downloadText(JSON.stringify({ report: res, options: settings || {}, format: 'json' }, null, 2),
+					'application/json', 'rrws-report.json');
+			});
 		});
 		actions.appendChild(jsonBtn);
 		var stopSocksBtn = E('button', { 'class': 'btn cbi-button' }, 'Остановить SOCKS');
@@ -188,18 +190,6 @@ function renderResults(view, res) {
 			});
 		});
 		actions.appendChild(stopSocksBtn);
-
-		// Destructive, so one confirmation guards it: a misclick must not
-		// wipe a full-pool result worth 1.5MB of scanning time.
-		var delBtn = E('button', { 'class': 'btn cbi-button cbi-button-remove' }, 'Удалить результаты');
-		delBtn.addEventListener('click', function() {
-			if (!window.confirm('Удалить все результаты скана?'))
-				return;
-			rrwsRpc.ubusCall('luci.rrws', 'scanResultClear', {}).then(function() {
-				view.renderResults({ endpoints: [] });
-			});
-		});
-		actions.appendChild(delBtn);
 		head.appendChild(actions);
 	}
 
@@ -335,9 +325,6 @@ function renderResults(view, res) {
 	if (!list.length) {
 		content.appendChild(E('div', { style: 'color:#888;padding:8px 0' },
 			'Рабочих эндпоинтов не найдено.'));
-		// Nothing to fold when the list is empty.
-		toggleBtn.disabled = true;
-		toggleBtn.style.opacity = '.5';
 		return;
 	}
 
@@ -603,13 +590,6 @@ function renderResults(view, res) {
 	// The collapse control hides the whole content block, so it also hides the
 	// sort bar - that is the intent, and collapsing stays a way to get the list
 	// out of the way entirely.
-	var collapsed = false;
-	toggleBtn.addEventListener('click', function() {
-		collapsed = !collapsed;
-		content.style.display = collapsed ? 'none' : '';
-		toggleBtn.textContent = collapsed ? 'Развернуть' : 'Свернуть';
-	});
-
 	renderCards();
 }
 
