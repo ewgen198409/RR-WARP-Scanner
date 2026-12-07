@@ -718,7 +718,8 @@ return view.extend({
 		var btnRow = E('div', { style: 'margin:14px 0' });
 		btnRow.appendChild(startBtn);
 		btnRow.appendChild(stopBtn);
-		sec.appendChild(btnRow);
+		// The scan actions go below the settings and tools, as in the Android
+		// form, instead of sitting above everything they control.
 
 		// These are the Android app's Tools functions and stay available all
 		// the time: neither command depends on the protocol chosen for the
@@ -759,6 +760,9 @@ return view.extend({
 		});
 		toolsRow.appendChild(stopToolBtn);
 		this.stopToolBtn = stopToolBtn;
+		// The row was built separately; without this append the panel showed
+		// only its heading and description, with no buttons at all.
+		toolsBox.appendChild(toolsRow);
 
 		// Live view of the running search: status, indeterminate bar and the
 		// engine's own lines (attempt number, SNI, x/y probes).
@@ -776,6 +780,7 @@ return view.extend({
 		this.toolLogEl = toolLog;
 		this.toolsWrap = null;
 		sec.appendChild(toolsBox);
+		sec.appendChild(btnRow);
 
 		// --- progress -----------------------------------------------------
 		var bar = E('div', { style: 'height:8px;background:#333;border-radius:4px;overflow:hidden;display:none' },
