@@ -613,8 +613,8 @@ return view.extend({
 		var spSection = E('div', { 'class': 'cbi-section rrws-panel' });
 		spSection.appendChild(E('h3', {}, 'Тест скорости'));
 		spSection.appendChild(E('p', { 'class': 'text-muted', style: 'margin:2px 0 8px 0' },
-			'Замер download внутри туннеля, по одному эндпоинту за раз. Идёт после обычного скана ' +
-			'и не меняет порядок результатов. Медленно.'));
+			'Замер download внутри туннеля, по одному эндпоинту за раз. Идёт после обычного скана. ' +
+			'При выборе «Скорость» включается автоматически и влияет на порядок результатов.'));
 
 		var spChk = E('input', { type: 'checkbox', name: 'speed' });
 		if (s.speed) spChk.checked = true;
@@ -632,6 +632,23 @@ return view.extend({
 			bestBySel.appendChild(opt);
 		});
 		spSection.appendChild(f('Выбирать лучший по', bestBySel));
+
+		// The engine runs the speed phase whenever best-by is "speed", even
+		// without --speed. Mirror that in the form so the switch cannot say the
+		// measurement is off while the run is going to perform it.
+		var syncSpeedChoice = function() {
+			if (bestBySel.value === 'speed') {
+				spChk.checked = true;
+				spChk.disabled = true;
+			} else {
+				spChk.disabled = false;
+			}
+		};
+		bestBySel.addEventListener('change', function() {
+			syncSpeedChoice();
+			self.persist();
+		});
+		syncSpeedChoice();
 
 		sec.appendChild(spSection);
 
