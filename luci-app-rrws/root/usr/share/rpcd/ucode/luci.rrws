@@ -97,6 +97,8 @@ const TIMEOUT_MAX = 30;
 const SAMPLE_MAX = 256;
 
 const DEFAULTS = {
+	// The three scan types match the Android app's segmented control.
+	preset: 'standard',
 	hosts: 500,
 	timeout: 3,
 	jobs: 64,
@@ -349,7 +351,7 @@ function known_nodes() {
 function get_settings() {
 	let s = read_json_file(SETTINGS) ?? {};
 	let out = {};
-	const keys = ['hosts', 'timeout', 'jobs', 'sample', 'proto', 'tg', 'tg_only',
+	const keys = ['preset', 'hosts', 'timeout', 'jobs', 'sample', 'proto', 'tg', 'tg_only',
 		'tun_ping', 'tun_ping_count',
 		'stable_only', 'port', 'jc', 'jmin', 'jmax', 'gen_i1', 'i1', 'i1_sni',
 		'full', 'ipv6', 'speed', 'speed_top', 'awg31_padding', 'awg31_rekey_after',
@@ -470,6 +472,10 @@ function save_opts(req) {
 	for (let k in current)
 		if (k != 'subnets') merged[k] = current[k];
 
+	if (a.preset != null) {
+		const p = trim_or(a.preset, '');
+		merged.preset = (p == 'standard' || p == 'durable' || p == 'full') ? p : 'standard';
+	}
 	if (a.hosts != null) merged.hosts = clamp(to_int(a.hosts, DEFAULTS.hosts), 1, HOSTS_MAX);
 	if (a.timeout != null) merged.timeout = clamp(to_int(a.timeout, DEFAULTS.timeout), 1, TIMEOUT_MAX);
 	if (a.jobs != null) merged.jobs = clamp(to_int(a.jobs, DEFAULTS.jobs), 1, JOBS_MAX);
@@ -522,7 +528,8 @@ function save_opts(req) {
 	if (a.exclude_countries != null) merged.exclude_countries = a.exclude_countries;
 
 	const body =
-		'{"hosts":' + merged.hosts +
+		'{"preset":"' + json_escape(merged.preset || 'standard') + '"' +
+		',"hosts":' + merged.hosts +
 		',"timeout":' + merged.timeout +
 		',"jobs":' + merged.jobs +
 		',"sample":' + merged.sample +
@@ -1309,7 +1316,7 @@ const methods = {
 		// Every accepted argument declared, or ubus rejects the whole call with
 		// "Invalid argument" before the handler ever runs.
 		args: {
-			sample: 0, timeout: 0, jobs: 0, port: 0,
+			preset: '', sample: 0, timeout: 0, jobs: 0, port: 0,
 			jc: 0, jmin: 0, jmax: 0,
 			proto: '', gen_i1: '', i1: '', i1_sni: '',
 			awg31_padding: '', awg31_rekey_after: '', awg31_rekey_timeout: '',

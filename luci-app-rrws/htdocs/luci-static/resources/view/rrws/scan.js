@@ -370,36 +370,61 @@ return view.extend({
 		};
 
 		// --- core params --------------------------------------------------
-		// The Android app offers three presets. Keep the same three here: they
-		// only set the fields below, so an expert can still override anything
-		// afterwards and the preset falls back to "свой".
-		var presetSel = E('select', { name: 'scan_preset' });
-		[['', 'Свой'], ['standard', 'Standard'], ['durable', 'Durable (TUN ping)'],
-		 ['full', 'Full (все адреса)']].forEach(function(o) {
-			var opt = E('option', { value: o[0] }, o[1]);
-			opt.selected = o[0] === (s.full ? 'full' : (s.tun_ping ? 'durable' : 'standard'));
-			presetSel.appendChild(opt);
-		});
-		sec.appendChild(f('Пресет', presetSel));
-		presetSel.addEventListener('change', function() {
-			var p = presetSel.value;
-			if (!p) return;
-			var setVal = function(name, value) {
-				var el = sec.querySelector('[name="' + name + '"]');
-				if (!el) return;
-				if (el.type === 'checkbox') el.checked = !!value;
-				else el.value = value;
-			};
-			// Standard: no in-tunnel durability burst and the small sample.
-			// Durable: 10 echoes. Full: every address in every subnet.
-			// Full ignores -n in the engine; keep the field at its minimum so the
-			// form's own range validation still passes.
-			setVal('sample', p === 'full' ? 1 : 5);
-			setVal('tun_ping', p !== 'standard');
+		// Android's three scan types are a segmented control, not a free-form
+		// preset: each one owns the sample/durability/full-pool fields below.
+		var PRESETS = [
+			{ id: 'standard', label: 'Standard',
+			  desc: 'Быстрый скан: по 5 адресов на подсеть, без проверки обрывов внутри туннеля.' },
+			{ id: 'durable', label: 'Durable',
+			  desc: 'Те же 5 адресов, но 10 эхо-пакетов в туннеле — ловит DPI-обрывы после handshake.' },
+			{ id: 'full', label: 'Full',
+			  desc: 'Все 254 адреса каждой подсети с проверкой обрывов. Самый долгий скан.' }
+		];
+		var preset = (s.preset === 'durable' || s.preset === 'full') ? s.preset : 'standard';
+		self.scanPreset = preset;
+		var presetBox = E('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' });
+		var presetDesc = E('div', { 'class': 'text-muted', style: 'font-size:12px;margin:4px 0 10px' });
+		var presetBtns = {};
+		var paintPreset = function() {
+			PRESETS.forEach(function(p) {
+				presetBtns[p.id].className = 'btn cbi-button' + (p.id === preset ? ' cbi-button-action' : '');
+			});
+			PRESETS.forEach(function(p) {
+				if (p.id === preset) presetDesc.textContent = p.desc;
+			});
+			var sample = sec.querySelector('[name="sample"]');
+			if (sample) sample.disabled = preset === 'full';
+			var pings = sec.querySelector('[name="tun_ping_count"]');
+			if (pings) pings.disabled = preset === 'durable';
+			var fullChk = sec.querySelector('[name="full"]');
+			if (fullChk) fullChk.disabled = preset !== 'full';
+		};
+		var setVal = function(name, value) {
+			var el = sec.querySelector('[name="' + name + '"]');
+			if (!el) return;
+			if (el.type === 'checkbox') el.checked = !!value;
+			else el.value = value;
+		};
+		var applyPreset = function(id) {
+			preset = id;
+			self.scanPreset = id;
+			// Standard: small sample, no durability. Durable: 10 echoes.
+			// Full: every address; the engine ignores -n, keep the field valid.
+			setVal('sample', id === 'full' ? 1 : 5);
+			setVal('full', id === 'full');
+			setVal('tun_ping', id !== 'standard');
 			setVal('tun_ping_count', 10);
-			setVal('full', p === 'full');
+			paintPreset();
 			self.persist();
+		};
+		PRESETS.forEach(function(p) {
+			var b = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px' }, p.label);
+			b.addEventListener('click', function() { applyPreset(p.id); });
+			presetBox.appendChild(b);
+			presetBtns[p.id] = b;
 		});
+		sec.appendChild(f('Тип сканирования', presetBox));
+		sec.appendChild(presetDesc);
 		sec.appendChild(f('Хостов на подсеть', num('sample', s.sample, 1, 256, 90, 'адресов на каждую подсеть, 1–256; всего подсетей 14')));
 		sec.appendChild(f('Таймаут (сек)', num('timeout', s.timeout, 1, 30, 70, 'ожидание handshake, 1–30')));
 		sec.appendChild(f('Потоков', num('jobs', s.jobs, 1, 64, 70, 'параллельных туннелей, 1–64')));
@@ -752,10 +777,6 @@ return view.extend({
 		sec.addEventListener('change', function(ev) {
 			var t = ev.target;
 			if (!t || !t.name) return;                    // dropdown rows have no name
-			if (presetSel && t.name !== 'scan_preset' &&
-			    (t.name === 'sample' || t.name === 'tun_ping' ||
-			     t.name === 'tun_ping_count' || t.name === 'full'))
-				presetSel.value = '';
 			self.persist();
 		});
 		sec.addEventListener('blur', function(ev) {
@@ -763,6 +784,7 @@ return view.extend({
 			if (t && t.name && t.tagName === 'INPUT') self.persist();
 		}, true);
 
+		paintPreset();
 		return sec;
 	},
 
@@ -843,6 +865,7 @@ return view.extend({
 		var ex = checkListValues(dropdowns.subnets);
 
 		var payload = {
+			preset: self.scanPreset || 'standard',
 			sample: parseInt(g('sample'), 10) || 0,
 			timeout: parseInt(g('timeout'), 10) || 3,
 			jobs: parseInt(g('jobs'), 10) || 8,
