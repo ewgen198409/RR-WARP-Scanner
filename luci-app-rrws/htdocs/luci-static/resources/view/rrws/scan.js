@@ -613,13 +613,8 @@ return view.extend({
 		var spSection = E('div', { 'class': 'cbi-section rrws-panel' });
 		spSection.appendChild(E('h3', {}, 'Тест скорости'));
 		spSection.appendChild(E('p', { 'class': 'text-muted', style: 'margin:2px 0 8px 0' },
-			'Замер download внутри туннеля, по одному эндпоинту за раз. Идёт после обычного скана. ' +
-			'При выборе «Скорость» включается автоматически и влияет на порядок результатов.'));
-
-		var spChk = E('input', { type: 'checkbox', name: 'speed' });
-		if (s.speed) spChk.checked = true;
-		spSection.appendChild(E('div', { style: 'margin-bottom:10px' },
-			chkLabel(spChk, 'Включить замер скорости')));
+			'Замер download внутри туннеля, по одному эндпоинту за раз. Включается сам, когда ниже ' +
+			'выбран «Лучший по скорости»; при выборе «Пинг» не проводится.'));
 
 		spSection.appendChild(f('MTU', num('mtu', s.mtu || 0, 576, 9000, 80, '0 — значение по умолчанию')));
 		spSection.appendChild(f('DNS (через запятую)', E('input', {
@@ -632,23 +627,6 @@ return view.extend({
 			bestBySel.appendChild(opt);
 		});
 		spSection.appendChild(f('Выбирать лучший по', bestBySel));
-
-		// The engine runs the speed phase whenever best-by is "speed", even
-		// without --speed. Mirror that in the form so the switch cannot say the
-		// measurement is off while the run is going to perform it.
-		var syncSpeedChoice = function() {
-			if (bestBySel.value === 'speed') {
-				spChk.checked = true;
-				spChk.disabled = true;
-			} else {
-				spChk.disabled = false;
-			}
-		};
-		bestBySel.addEventListener('change', function() {
-			syncSpeedChoice();
-			self.persist();
-		});
-		syncSpeedChoice();
 
 		sec.appendChild(spSection);
 
@@ -918,7 +896,9 @@ return view.extend({
 			tg: c('tg'),
 			tun_ping: c('tun_ping'),
 			tun_ping_count: parseInt(g('tun_ping_count'), 10) || 10,
-			full: c('full'), ipv6: c('ipv6'), speed: c('speed'),
+			// The ranking choice decides whether to measure speed: no extra switch.
+			full: c('full'), ipv6: c('ipv6'),
+			speed: (g('best_by') || 'ping') === 'speed',
 			exclude_nodes: checkListValues(dropdowns.excludeNodes),
 			include_nodes: checkListValues(dropdowns.includeNodes),
 			include_countries: countries('include_countries'),

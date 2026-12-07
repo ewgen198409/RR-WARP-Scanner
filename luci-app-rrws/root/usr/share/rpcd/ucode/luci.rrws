@@ -640,8 +640,9 @@ function build_scan_args(s) {
 	if (s.best_by && s.best_by != 'ping') push(args, '--best-by', s.best_by);
 	if (s.masque_sni) push(args, '--masque-sni', s.masque_sni);
 	if (s.masque_attempts) push(args, '--masque-attempts', '' + s.masque_attempts);
-	// Android has no cap: measure every endpoint the tables pick.
-	if (s.speed) push(args, '--speed');
+	// Speed measurement follows the ranking choice alone: "speed" measures it,
+	// "ping" does not. A stale speed flag in the settings is ignored.
+	if (s.best_by == 'speed') push(args, '--speed');
 
 	// node/country filters
 	if (length(s.include_nodes)) push(args, '--node', join_list(s.include_nodes, ','));
