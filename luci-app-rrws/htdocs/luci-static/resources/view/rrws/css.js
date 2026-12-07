@@ -87,6 +87,15 @@ function injectPageCss() {
 		'.rrws-card-torn { border-left-color: #b91c1c; opacity: .65; }',
 		// The metadata line follows the theme so it stays legible on whatever
 		'.rrws-card-meta { font-size: 13px; margin-top: 4px; color: var(--text-color-medium, #666); }',
+		// Rendered config preview: use the same surface as the log pane, but
+		// keep long I1 strings from stretching the card sideways.
+		'.rrws-config-preview pre {',
+		'  margin: 0;',
+		'  padding: 8px 10px;',
+		'  font-size: 12px;',
+		'  overflow-wrap: anywhere;',
+		'  word-break: break-all;',
+		'}',
 		// Actions have their own full-width row and wrap instead of squeezing
 		// the endpoint values into a narrow column.
 		'.rrws-card-actions {',

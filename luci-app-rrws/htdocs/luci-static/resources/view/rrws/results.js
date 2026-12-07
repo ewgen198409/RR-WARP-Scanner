@@ -60,7 +60,11 @@ function downloadText(text, mime, name) {
 	var link = document.createElement('a');
 	link.href = URL.createObjectURL(blob);
 	link.download = name;
+	// Some browsers ignore a click on an anchor that is not in the document;
+	// keeping it detached made "Скачать" look like it did nothing.
+	document.body.appendChild(link);
 	link.click();
+	document.body.removeChild(link);
 	setTimeout(function() { URL.revokeObjectURL(link.href); }, 2000);
 }
 
@@ -466,17 +470,59 @@ function renderResults(view, res) {
 				fmtSel.appendChild(opt);
 			});
 			actions.appendChild(fmtSel);
-			var dlBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', style: 'font-size:12px' }, 'Скачать конфиг');
-			dlBtn.addEventListener('click', function() {
-				var f = null;
-				formats.forEach(function(x) { if (x[0] === fmtSel.value) f = x; });
-				if (!f) return;
-				dlBtn.disabled = true;
-				fmt.renderConfig(r.endpoint, f[0]).then(function(text) {
-					downloadText(text, f[2], 'rrws-' + r.endpoint.replace(/[^a-zA-Z0-9.-]/g, '_') + '.' + f[3]);
+
+			var preview = E('div', { 'class': 'rrws-config-preview', style: 'display:none;margin-top:8px' });
+			var pre = E('pre', { style: 'max-height:260px;overflow:auto;white-space:pre-wrap' });
+			preview.appendChild(pre);
+			var shownText = null, shownFormat = null, shownFile = null;
+
+			function selectedFormat() {
+				var found = null;
+				formats.forEach(function(x) { if (x[0] === fmtSel.value) found = x; });
+				return found || formats[0];
+			}
+			function loadConfig() {
+				var f = selectedFormat();
+				return fmt.renderConfig(r.endpoint, f[0]).then(function(text) {
+					shownText = text;
+					shownFormat = f;
+					shownFile = 'rrws-' + r.endpoint.replace(/[^a-zA-Z0-9.-]/g, '_') + '.' + f[3];
+					return text;
 				}).catch(function(e) {
 					ui.addNotification(null, E('p', {}, String(e.message || e)), 'error');
-				}).then(function() { dlBtn.disabled = false; }, function() { dlBtn.disabled = false; });
+					throw e;
+				});
+			}
+
+			var previewOpen = false;
+			var showBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', style: 'font-size:12px' }, 'Показать конфиг');
+			showBtn.addEventListener('click', function() {
+				if (previewOpen) {
+					preview.style.display = 'none';
+					previewOpen = false;
+					showBtn.textContent = 'Показать конфиг';
+					return;
+				}
+				showBtn.disabled = true;
+				loadConfig().then(function(text) {
+					pre.textContent = text;
+					preview.style.display = '';
+					previewOpen = true;
+					showBtn.textContent = 'Скрыть конфиг';
+					showBtn.disabled = false;
+				}, function() { showBtn.disabled = false; });
+			});
+			actions.appendChild(showBtn);
+
+			var dlBtn = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px' }, 'Скачать');
+			dlBtn.addEventListener('click', function() {
+				dlBtn.disabled = true;
+				(shownText !== null && fmtSel.value === shownFormat[0]
+					? Promise.resolve(shownText)
+					: loadConfig()).then(function(text) {
+					downloadText(text, shownFormat[2], shownFile);
+					dlBtn.disabled = false;
+				}, function() { dlBtn.disabled = false; });
 			});
 			actions.appendChild(dlBtn);
 
@@ -484,13 +530,20 @@ function renderResults(view, res) {
 			var copyBtn = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px' },
 				masqueResult ? 'Скопировать JSON' : 'Скопировать .conf');
 			copyBtn.addEventListener('click', function() {
-				fmt.renderConfig(r.endpoint, formats[0][0]).then(function(text) {
+				(shownText !== null && fmtSel.value === shownFormat[0]
+					? Promise.resolve(shownText)
+					: loadConfig()).then(function(text) {
 					fmt.copyText(text, copyBtn);
-				}).catch(function(e) {
-					ui.addNotification(null, E('p', {}, String(e.message || e)), 'error');
-				});
+				}, function() {});
 			});
 			actions.appendChild(copyBtn);
+			fmtSel.addEventListener('change', function() {
+				preview.style.display = 'none';
+				previewOpen = false;
+				shownText = null;
+				showBtn.textContent = 'Показать конфиг';
+			});
+
 			var socksBtn = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px' }, 'SOCKS5');
 			socksBtn.addEventListener('click', function() {
 				var port = parseInt(window.prompt('Локальный порт SOCKS5', '1080') || '1080', 10);
@@ -505,6 +558,7 @@ function renderResults(view, res) {
 			});
 			actions.appendChild(socksBtn);
 			row.appendChild(actions);
+			row.appendChild(preview);
 
 			cardsBox.appendChild(row);
 		});
