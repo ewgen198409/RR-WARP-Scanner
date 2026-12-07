@@ -720,18 +720,15 @@ return view.extend({
 		btnRow.appendChild(stopBtn);
 		sec.appendChild(btnRow);
 
-		// These are the Android app's Tools screen, not part of a normal scan.
-		// Give them their own labelled block so it is clear why they exist and
-		// why one of them is disabled for the current protocol.
-		// Collapsed by default: a normal scan does not need these, and showing
-		// them unconditionally made the page look like a required step.
-		var toolsWrap = E('details', { 'class': 'rrws-disclosure', style: 'margin:14px 0' });
-		toolsWrap.appendChild(E('summary', {}, 'Инструменты поиска параметров (если обычный скан не помогает)'));
-		var toolsBox = E('div', { 'class': 'cbi-section rrws-panel', style: 'margin-top:8px' });
-		toolsBox.appendChild(E('h3', {}, 'Инструменты поиска параметров'));
+		// These are the Android app's Tools functions and stay available all
+		// the time: neither command depends on the protocol chosen for the
+		// ordinary scan (find-junk is always AWG, find-sni uses its own MASQUE
+		// transport setting), so disabling them by scan protocol was wrong.
+		var toolsBox = E('div', { 'class': 'cbi-section rrws-panel', style: 'margin:14px 0' });
+		toolsBox.appendChild(E('h3', {}, 'Инструменты подбора обфускации'));
 		toolsBox.appendChild(E('p', { 'class': 'text-muted', style: 'font-size:13px;margin:4px 0 10px' },
-			'Если скан не находит рабочие эндпоинты, эти кнопки подбирают параметры, которые сеть пропускает. ' +
-			'Результат сохраняется в форму; обычный скан после этого запускается вручную.'));
+			'Доступны всегда, независимо от выбранного протокола. Подбирают параметры, которые проходят через сеть, ' +
+			'и сохраняют результат в форму; обычный скан после этого запускается вручную.'));
 		var toolsRow = E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' });
 		var junkBtn = E('button', { 'class': 'btn cbi-button' }, 'Найти AWG-параметры');
 		junkBtn.title = 'Подбор Jc/Jmin/Jmax и I1 для AmneziaWG (аналог find-junk)';
@@ -755,13 +752,6 @@ return view.extend({
 			});
 		});
 		toolsRow.appendChild(sniBtn);
-		var syncToolButtons = function() {
-			var p = protoSel.value || '';
-			junkBtn.disabled = !(p === 'awg' || p === 'awg31');
-			sniBtn.disabled = p.indexOf('masque') !== 0;
-		};
-		protoSel.addEventListener('change', syncToolButtons);
-		syncToolButtons();
 		var stopToolBtn = E('button', { 'class': 'btn cbi-button cbi-button-reset' }, 'Остановить подбор');
 		stopToolBtn.disabled = true;
 		stopToolBtn.addEventListener('click', function() {
@@ -784,9 +774,8 @@ return view.extend({
 		this.toolStatusEl = toolStatusEl;
 		this.toolBarEl = toolBar;
 		this.toolLogEl = toolLog;
-		this.toolsWrap = toolsWrap;
-		toolsWrap.appendChild(toolsBox);
-		sec.appendChild(toolsWrap);
+		this.toolsWrap = null;
+		sec.appendChild(toolsBox);
 
 		// --- progress -----------------------------------------------------
 		var bar = E('div', { style: 'height:8px;background:#333;border-radius:4px;overflow:hidden;display:none' },
