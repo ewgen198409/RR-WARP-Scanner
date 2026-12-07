@@ -26,6 +26,7 @@ const LOG = RUNDIR + '/scan.log';
 const RPC_LOG = '/tmp/rrws.rpc.log';
 const SCAN_ID = RUNDIR + '/scanid';
 const TOOL_PID = RUNDIR + '/tool.pid';
+const TOOL_KIND = RUNDIR + '/tool-kind';
 const TOOL_RESULT = RUNDIR + '/tool-result.json';
 const TOOL_LOG = RUNDIR + '/tool.log';
 const SOCKS_PID = RUNDIR + '/socks.pid';
@@ -690,6 +691,7 @@ function run_tool(req, kind) {
 	ensure_rundir();
 	try { unlink(TOOL_RESULT); } catch (e) {}
 	try { unlink(TOOL_PID); } catch (e) {}
+	writefile(TOOL_KIND, kind);
 	writefile(TOOL_LOG, '');
 	const s = get_settings();
 	let proto = kind == 'find-sni' ? (s.masque_proto || 'masque') : 'awg';
@@ -811,6 +813,7 @@ function stop_tool() {
 	const pid = trim(read_file(TOOL_PID) ?? '');
 	if (length(pid)) command('kill -TERM ' + pid + ' 2>/dev/null');
 	try { unlink(TOOL_PID); } catch (e) {}
+	try { unlink(TOOL_KIND); } catch (e) {}
 	return { stopped: true };
 }
 
@@ -1353,7 +1356,14 @@ const methods = {
 		call: function() {
 			const pid = trim(read_file(TOOL_PID) ?? '');
 			const socksPid = trim(read_file(SOCKS_PID) ?? '');
-			return { running: tool_running(), socks_running: length(socksPid) && file_exists('/proc/' + socksPid) };
+			const log = read_file(TOOL_LOG) ?? '';
+			return {
+				running: tool_running(),
+				operation: trim(read_file(TOOL_KIND) ?? ''),
+				// The last lines are what the search page shows while it runs.
+				log: length(log) > 4000 ? substr(log, length(log) - 4000) : log,
+				socks_running: length(socksPid) && file_exists('/proc/' + socksPid)
+			};
 		}
 	},
 	toolResult: {

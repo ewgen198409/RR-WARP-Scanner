@@ -89,6 +89,21 @@ function injectPageCss() {
 		'.rrws-card-meta { font-size: 13px; margin-top: 4px; color: var(--text-color-medium, #666); }',
 		// Rendered config preview: use the same surface as the log pane, but
 		// keep long I1 strings from stretching the card sideways.
+		// Indeterminate bar for find-junk / find-sni: those commands have no
+		// numeric progress file, but the moving stripe shows the search is alive.
+		'.rrws-tool-bar > div {',
+		'  animation: rrws-indeterminate 1.4s ease-in-out infinite;',
+		'}',
+		'@keyframes rrws-indeterminate {',
+		'  from { margin-left: -35%; }',
+		'  to { margin-left: 100%; }',
+		'}',
+		'.rrws-tool-log {',
+		'  background: var(--background-color-high, #111);',
+		'  border: 1px solid var(--border-color-low, #e4e4e4);',
+		'  padding: 8px 10px;',
+		'  overflow-wrap: anywhere;',
+		'}',
 		'.rrws-config-preview pre {',
 		'  margin: 0;',
 		'  padding: 8px 10px;',

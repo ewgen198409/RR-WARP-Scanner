@@ -763,7 +763,21 @@ return view.extend({
 		});
 		toolsRow.appendChild(stopToolBtn);
 		this.stopToolBtn = stopToolBtn;
-		toolsBox.appendChild(toolsRow);
+
+		// Live view of the running search: status, indeterminate bar and the
+		// engine's own lines (attempt number, SNI, x/y probes).
+		var toolStatusEl = E('div', { style: 'margin-top:10px;font-size:13px;color:#bbb;display:none' });
+		var toolBar = E('div', { 'class': 'rrws-tool-bar',
+			style: 'height:6px;background:#333;border-radius:4px;overflow:hidden;margin-top:6px;display:none' },
+			E('div', { style: 'height:100%;width:35%;background:#4a8' }));
+		var toolLog = E('pre', { 'class': 'rrws-tool-log',
+			style: 'display:none;max-height:170px;overflow:auto;font-size:12px;margin:8px 0 0' });
+		toolsBox.appendChild(toolStatusEl);
+		toolsBox.appendChild(toolBar);
+		toolsBox.appendChild(toolLog);
+		this.toolStatusEl = toolStatusEl;
+		this.toolBarEl = toolBar;
+		this.toolLogEl = toolLog;
 		sec.appendChild(toolsBox);
 
 		// --- progress -----------------------------------------------------
@@ -805,6 +819,25 @@ return view.extend({
 	pollTool: function(kind) {
 		var self = this;
 		if (this.stopToolBtn) this.stopToolBtn.disabled = false;
+		var label = kind === 'find-junk' ? 'Поиск AWG-параметров' : 'Поиск MASQUE SNI';
+		var showTool = function(st) {
+			if (self.toolStatusEl) {
+				self.toolStatusEl.style.display = '';
+				self.toolStatusEl.textContent = label + (st && st.running ? ' — идёт поиск…' : ' — завершение…');
+			}
+			if (self.toolBarEl) self.toolBarEl.style.display = '';
+			if (self.toolLogEl && st && st.log) {
+				self.toolLogEl.style.display = '';
+				self.toolLogEl.textContent = st.log;
+				self.toolLogEl.scrollTop = self.toolLogEl.scrollHeight;
+			}
+		};
+		var hideTool = function() {
+			if (self.toolStatusEl) self.toolStatusEl.style.display = 'none';
+			if (self.toolBarEl) self.toolBarEl.style.display = 'none';
+			if (self.toolLogEl) self.toolLogEl.style.display = 'none';
+		};
+		showTool({ running: true });
 		// setsid has not written the pidfile yet when the first tick lands, so a
 		// fresh tool can look "not running" and be mistaken for a finished one.
 		var sawRunning = false;
@@ -812,12 +845,14 @@ return view.extend({
 		var GRACE_MS = 15000;
 		var tick = function() {
 			return callToolStatus().then(function(st) {
+				showTool(st);
 				if (st && st.running) {
 					sawRunning = true;
 					return;
 				}
 				if (!sawRunning && (Date.now() - startedAt) <= GRACE_MS) return;
 				L.Poll.remove(tick);
+				hideTool();
 				if (self.stopToolBtn) self.stopToolBtn.disabled = true;
 				callToolResult().then(function(r) {
 					var data = r && r.result;
