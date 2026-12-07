@@ -1,4 +1,4 @@
-# OpenWRT WARP SCANNER
+# WARP-Scout_OpenWRT
 
 **Поиск рабочих эндпоинтов Cloudflare WARP прямо на роутере. С проверкой, что
 через них действительно работает Telegram.**
@@ -14,7 +14,7 @@ WARP, проверяет каждый настоящим туннелем, из�
 
 Движок — статический Go-бинарник с userspace-реализацией AmneziaWG.
 
-![Страница OpenWRT WARP SCANNER в LuCI](.github/assets/01-overview.png)
+![Страница WARP-Scout_OpenWRT в LuCI](.github/assets/01-overview.png)
 
 ## Содержание
 
@@ -94,7 +94,7 @@ libc, ca-certificates, luci-base, rpcd-mod-ucode
 После установки открыть страницу с **Ctrl+F5**: LuCI кэширует карту меню, и без
 сброса кэша пункт может не появиться.
 
-Приложение появится в **Services → OpenWRT WARP SCANNER**.
+Приложение появится в **Services → WARP-Scout_OpenWRT**.
 
 ## Использование
 

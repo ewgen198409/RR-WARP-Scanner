@@ -1,5 +1,5 @@
 #!/bin/sh
-# OpenWRT WARP SCANNER registration ladder: standard attempt, then zeroblock
+# WARP-Scout_OpenWRT registration ladder: standard attempt, then zeroblock
 # as a last resort.
 # Launched detached by luci.rrws; stdout and stderr land in the registration
 # log, so every line here is visible on the page.

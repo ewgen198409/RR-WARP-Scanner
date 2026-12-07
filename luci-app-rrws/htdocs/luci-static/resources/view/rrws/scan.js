@@ -7,7 +7,7 @@
 'require view.rrws.css as rrwsCss';
 'require view.rrws.results as resultsView';
 
-// OpenWRT WARP SCANNER - LuCI front end for the /usr/bin/rrws engine. The page is
+// WARP-Scout_OpenWRT - LuCI front end for the /usr/bin/rrws engine. The page is
 // split into sibling modules: rpc (transport), format (conf, badges, colours),
 // widgets (checklists), css (page styles), results (result panel).
 
@@ -87,7 +87,7 @@ return view.extend({
 				: 'background:#b91c1c;color:#fff;padding:2px 8px;border-radius:3px;font-weight:600'
 		}, acct.registered ? 'ЗАРЕГИСТРИРОВАН' : 'НЕ ЗАРЕГИСТРИРОВАН');
 
-		headerEl.appendChild(E('h2', {}, 'OpenWRT WARP SCANNER'));
+		headerEl.appendChild(E('h2', {}, 'WARP-Scout_OpenWRT'));
 		var descr = E('div', { 'class': 'cbi-map-descr' },
 			'Поиск рабочих Cloudflare WARP-эндпоинтов через userspace-движок AmneziaWG. Версия: ');
 		descr.appendChild(appVerEl);

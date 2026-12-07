@@ -218,7 +218,7 @@ INSTALLED_SIZE=$(( INSTALLED_KB * 1024 ))
 # path replaced them.
 DEPENDS="libc, ca-certificates, luci-base, rpcd-mod-ucode"
 
-DESC="OpenWRT WARP SCANNER (luci-app-rrws). Scans Cloudflare WARP endpoints from the router using a userspace AmneziaWG engine, ranks them by latency and real Telegram reachability, and exports a ready .conf for the best endpoint. LuCI page under Services -> OpenWRT WARP SCANNER."
+DESC="WARP-Scout_OpenWRT (luci-app-rrws). Scans Cloudflare WARP endpoints from the router using a userspace AmneziaWG engine, ranks them by latency and real Telegram reachability, and exports a ready .conf for the best endpoint. LuCI page under Services -> WARP-Scout_OpenWRT."
 
 # ---------------------------------------------------------------- 3. ipk -----
 build_ipk() {

@@ -1,6 +1,6 @@
 {
 	"luci-app-rrws": {
-		"description": "Grant access to OpenWRT WARP SCANNER",
+		"description": "Grant access to WARP-Scout_OpenWRT",
 		"read": {
 			"ubus": {
 				"luci.rrws": [

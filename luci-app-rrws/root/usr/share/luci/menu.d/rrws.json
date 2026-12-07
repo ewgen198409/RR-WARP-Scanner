@@ -1,6 +1,6 @@
 {
 	"admin/services/rrws": {
-		"title": "OpenWRT WARP SCANNER",
+		"title": "WARP-Scout_OpenWRT",
 		"order": 82,
 		"action": {
 			"type": "view",

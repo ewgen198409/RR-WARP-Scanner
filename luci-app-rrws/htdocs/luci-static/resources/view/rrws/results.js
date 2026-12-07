@@ -73,7 +73,7 @@ function downloadText(text, mime, name) {
 // header and one line per endpoint, readable without a JSON viewer.
 function reportText(list, res) {
 	var lines = [
-		'# OpenWRT WARP SCANNER report',
+		'# WARP-Scout_OpenWRT report',
 		'# found: ' + (res && res.working || 0) + ', probed: ' + (res && res.probed || list.length),
 		'# endpoint\tnode\tcountry\tcity\tping_ms\ttun_ping_ms\tloss_pct\tspeed_mbps\ttelegram',
 		''
