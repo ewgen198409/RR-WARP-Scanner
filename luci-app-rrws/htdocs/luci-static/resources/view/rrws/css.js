@@ -68,6 +68,12 @@ function injectPageCss() {
 		'.rrws-disclosure[open] > summary { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }',
 		// Result cards.
 		'.rrws-card {',
+		// Always two rows: the endpoint data and the actions. A single row only
+		// works while there are two buttons; with more, the text column shrinks
+		// to a few pixels and the labels wrap under the buttons.
+		'  display: flex;',
+		'  flex-direction: column;',
+		'  align-items: stretch;',
 		'  border-left: 4px solid var(--border-color-high, #444);',
 		'  border-top: 1px solid var(--border-color-medium, rgba(128,128,128,.35));',
 		'  border-right: 1px solid var(--border-color-medium, rgba(128,128,128,.35));',
@@ -81,24 +87,20 @@ function injectPageCss() {
 		'.rrws-card-torn { border-left-color: #b91c1c; opacity: .65; }',
 		// The metadata line follows the theme so it stays legible on whatever
 		'.rrws-card-meta { font-size: 13px; margin-top: 4px; color: var(--text-color-medium, #666); }',
-		// The actions sit on the same line as the endpoint, pinned to the right edge
-		// of the card. `flex: 0 0 auto` keeps them at their natural width so the
-		// text column is the part that shrinks on a narrow screen.
+		// Actions have their own full-width row and wrap instead of squeezing
+		// the endpoint values into a narrow column.
 		'.rrws-card-actions {',
 		'  display: flex;',
 		'  align-items: center;',
+		'  flex-wrap: wrap;',
 		'  gap: 6px;',
-		'  flex: 0 0 auto;',
-		'  margin: 0;',
+		'  margin-top: 8px;',
 		'}',
 		// On a phone the one-row layout has no room: the text column shrinks until
 		// every label wraps onto its own line, which is what the mobile screenshot
 		// showed. Below this width the card stacks instead - data on top, actions
 		// underneath - and the actions get their own full-width row.
 		'@media (max-width: 700px) {',
-		'  .rrws-card { flex-direction: column; align-items: stretch; }',
-		'  .rrws-card-actions { justify-content: flex-start; margin-top: 8px; }',
-		'  .rrws-card-actions > .btn { flex: 1 1 auto; }',
 		// The endpoint line and the node summary both wrap on a phone; without this
 		// the badges and node codes pile up with no separation.
 		'  .rrws-card-meta { line-height: 1.6; }',

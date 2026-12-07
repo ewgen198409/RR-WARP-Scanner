@@ -37,52 +37,6 @@ function copyText(txt, btn) {
 	}
 }
 
-// AmneziaWG client config for one found endpoint, built from confBase + account.
-function makeConf(endpoint) {
-	if (!confData) return '';
-	// Match the engine's renderIface: only AmneziaWG carries Jc/Jmin/Jmax/I1,
-	// and only 3.1 carries the extended parameters. Emitting them for a plain
-	// WireGuard run would hand out a config that claims obfuscation it never had.
-	var proto = confData.proto || 'awg';
-	var isAwg = proto === 'awg' || proto === 'awg31';
-	var l = [];
-	l.push('[Interface]');
-	l.push('PrivateKey = ' + (confData.private_key || ''));
-	l.push('Address = ' + (confData.address || '172.16.0.2/32'));
-	l.push('DNS = ' + (confData.dns || '1.1.1.1, 1.0.0.1'));
-	l.push('MTU = ' + (confData.mtu || '1280'));
-	if (isAwg) {
-		l.push('Jc = ' + (confData.jc || '6'));
-		l.push('Jmin = ' + (confData.jmin || '10'));
-		l.push('Jmax = ' + (confData.jmax || '50'));
-		if (confData.i1) l.push('I1 = ' + confData.i1);
-	}
-	if (proto === 'awg31') {
-		l.push('ContentPaddingAddition = ' + (confData.awg31_padding || '16-128'));
-		[
-			['RekeyAfterTime', 'awg31_rekey_after'],
-			['RekeyTimeout', 'awg31_rekey_timeout'],
-			['RejectAfterTime', 'awg31_reject_after'],
-			['KeepaliveTimeout', 'awg31_keepalive_timeout'],
-			['MaxHandshakeAttempts', 'awg31_max_handshakes']
-		].forEach(function(p) {
-			if (confData[p[1]]) l.push(p[0] + ' = ' + confData[p[1]]);
-		});
-		if (confData.disable_cookies) l.push('DisableCookies = on');
-		if (confData.random_trailers) l.push('RandomTrailers = on');
-	}
-	l.push('');
-	l.push('[Peer]');
-	l.push('PublicKey = ' + (confData.peer_public_key || ''));
-	l.push('Endpoint = ' + endpoint);
-	l.push('AllowedIPs = ' + (confData.allowed_ips || '0.0.0.0/0'));
-	l.push('PersistentKeepalive = ' + (confData.keepalive || '25'));
-	// No trailing newline. It is harmless in a file, but this string is also
-	// pasted into a textarea (zeroblock's interface field), where a dangling
-	// blank line reads as a stray character and some paste paths keep it.
-	return l.join('\n');
-}
-
 // Title for the .conf export, so a plain WireGuard result is not labelled AWG.
 function confTitle() {
 	var proto = confData ? confData.proto : 'awg';
@@ -162,7 +116,6 @@ return baseclass.extend({
 	setConf: setConf,
 	getConf: function() { return confData || {}; },
 	copyText: copyText,
-	makeConf: makeConf,
 	renderConfig: function(endpoint, format) {
 		if (!rpcModule) rpcModule = require('view.rrws.rpc');
 		var d = confData || {};

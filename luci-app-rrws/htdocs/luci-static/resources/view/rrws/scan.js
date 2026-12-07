@@ -370,6 +370,36 @@ return view.extend({
 		};
 
 		// --- core params --------------------------------------------------
+		// The Android app offers three presets. Keep the same three here: they
+		// only set the fields below, so an expert can still override anything
+		// afterwards and the preset falls back to "свой".
+		var presetSel = E('select', { name: 'scan_preset' });
+		[['', 'Свой'], ['standard', 'Standard'], ['durable', 'Durable (TUN ping)'],
+		 ['full', 'Full (все адреса)']].forEach(function(o) {
+			var opt = E('option', { value: o[0] }, o[1]);
+			opt.selected = o[0] === (s.full ? 'full' : (s.tun_ping ? 'durable' : 'standard'));
+			presetSel.appendChild(opt);
+		});
+		sec.appendChild(f('Пресет', presetSel));
+		presetSel.addEventListener('change', function() {
+			var p = presetSel.value;
+			if (!p) return;
+			var setVal = function(name, value) {
+				var el = sec.querySelector('[name="' + name + '"]');
+				if (!el) return;
+				if (el.type === 'checkbox') el.checked = !!value;
+				else el.value = value;
+			};
+			// Standard: no in-tunnel durability burst and the small sample.
+			// Durable: 10 echoes. Full: every address in every subnet.
+			// Full ignores -n in the engine; keep the field at its minimum so the
+			// form's own range validation still passes.
+			setVal('sample', p === 'full' ? 1 : 5);
+			setVal('tun_ping', p !== 'standard');
+			setVal('tun_ping_count', 10);
+			setVal('full', p === 'full');
+			self.persist();
+		});
 		sec.appendChild(f('Хостов на подсеть', num('sample', s.sample, 1, 256, 90, 'адресов на каждую подсеть, 1–256; всего подсетей 14')));
 		sec.appendChild(f('Таймаут (сек)', num('timeout', s.timeout, 1, 30, 70, 'ожидание handshake, 1–30')));
 		sec.appendChild(f('Потоков', num('jobs', s.jobs, 1, 64, 70, 'параллельных туннелей, 1–64')));
@@ -722,6 +752,10 @@ return view.extend({
 		sec.addEventListener('change', function(ev) {
 			var t = ev.target;
 			if (!t || !t.name) return;                    // dropdown rows have no name
+			if (presetSel && t.name !== 'scan_preset' &&
+			    (t.name === 'sample' || t.name === 'tun_ping' ||
+			     t.name === 'tun_ping_count' || t.name === 'full'))
+				presetSel.value = '';
 			self.persist();
 		});
 		sec.addEventListener('blur', function(ev) {

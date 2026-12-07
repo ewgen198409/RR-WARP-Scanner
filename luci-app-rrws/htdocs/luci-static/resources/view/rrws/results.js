@@ -55,6 +55,34 @@ function socksArgs(endpoint, port) {
 	return args;
 }
 
+function downloadText(text, mime, name) {
+	var blob = new Blob([text], { type: mime });
+	var link = document.createElement('a');
+	link.href = URL.createObjectURL(blob);
+	link.download = name;
+	link.click();
+	setTimeout(function() { URL.revokeObjectURL(link.href); }, 2000);
+}
+
+// The plain report is the same idea as the Android app's TXT export: a short
+// header and one line per endpoint, readable without a JSON viewer.
+function reportText(list, res) {
+	var lines = [
+		'# OpenWRT WARP SCANNER report',
+		'# found: ' + (res && res.working || 0) + ', probed: ' + (res && res.probed || list.length),
+		'# endpoint\tnode\tcountry\tcity\tping_ms\ttun_ping_ms\tloss_pct\tspeed_mbps\ttelegram',
+		''
+	];
+	list.forEach(function(r) {
+		lines.push([
+			r.endpoint, r.node || '', r.country || '', r.city || '',
+			r.ping_ms || 0, r.tun_ping_ms || 0, r.loss_pct || 0,
+			r.speed_mbps || 0, r.tg_ok ? 'ok' : (r.tg_seen ? 'partial' : '-')
+		].join('\t'));
+	});
+	return lines.join('\n') + '\n';
+}
+
 function renderResults(view, res) {
 	var box = view.resultsEl;
 	if (!box) return;
@@ -102,30 +130,27 @@ function renderResults(view, res) {
 	head.appendChild(left);
 
 	if (list.length) {
-		// Both result actions live in one right-side group: the head is
-		// space-between, so bare children would spread across the whole row.
-		var actions = E('div', { style: 'display:flex;align-items:center;gap:8px' });
-		// The bulk file is a WireGuard-style .conf text. MASQUE endpoints use
-		// usque JSON instead, so offering it there would hand out a config of the
-		// wrong type; per-endpoint buttons still cover those results.
-		if (String(fmt.getConf().proto || '').indexOf('masque') !== 0) {
-			var dlBtn = E('button', { 'class': 'btn cbi-button' }, 'Скачать всё .txt');
-			dlBtn.addEventListener('click', function() {
-				// A blank line plus a numbered header between configs: glued
-				// back-to-back they read as one cut-off config in an editor.
-				// '#' comments are legal in wg-format files.
-				var txt = list.map(function(r, i) {
-					return '# ' + (i + 1) + ': ' + r.endpoint + '\n' + fmt.makeConf(r.endpoint);
-				}).join('\n\n');
-				var blob = new Blob([txt], { type: 'text/plain' });
-				var a = document.createElement('a');
-				a.href = URL.createObjectURL(blob);
-				a.download = 'rrws-configs.txt';
-				a.click();
-				setTimeout(function() { URL.revokeObjectURL(a.href); }, 2000);
+		// Global actions follow the Android app's report menu: export the report
+		// as text or JSON, and stop the loopback SOCKS server from one place
+		// instead of repeating a button on every result card.
+		var actions = E('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' });
+		var txtBtn = E('button', { 'class': 'btn cbi-button' }, 'Отчёт .txt');
+		txtBtn.addEventListener('click', function() {
+			downloadText(reportText(list, res), 'text/plain', 'rrws-report.txt');
+		});
+		actions.appendChild(txtBtn);
+		var jsonBtn = E('button', { 'class': 'btn cbi-button' }, 'Отчёт .json');
+		jsonBtn.addEventListener('click', function() {
+			downloadText(JSON.stringify(res, null, 2), 'application/json', 'rrws-report.json');
+		});
+		actions.appendChild(jsonBtn);
+		var stopSocksBtn = E('button', { 'class': 'btn cbi-button' }, 'Остановить SOCKS');
+		stopSocksBtn.addEventListener('click', function() {
+			rrwsRpc.callStopSocks().then(function() {
+				ui.addNotification(null, E('p', {}, 'SOCKS5 остановлен'), 'info');
 			});
-			actions.appendChild(dlBtn);
-		}
+		});
+		actions.appendChild(stopSocksBtn);
 
 		// Destructive, so one confirmation guards it: a misclick must not
 		// wipe a full-pool result worth 1.5MB of scanning time.
@@ -376,12 +401,10 @@ function renderResults(view, res) {
 			var cls = 'rrws-card' + (r.torn ? ' rrws-card-torn' : (isBest ? ' rrws-card-best' : ''));
 			var row = E('div', { 'class': cls });
 
-			// One row per result: identity on the left, actions pinned right.
-			row.style.display = 'flex';
-			row.style.alignItems = 'center';
-			row.style.gap = '12px';
-
-			var info = E('div', { style: 'flex:1 1 auto;min-width:0' });
+			// Data on top, actions underneath. A single row squeezed the text
+			// column to a few pixels once more than two export buttons were
+			// shown: every label wrapped and the buttons overlapped the values.
+			var info = E('div', { style: 'min-width:0' });
 
 			var line1 = E('div', { style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap' });
 			line1.appendChild(E('code', { style: 'font-size:14px' }, r.endpoint));
@@ -431,31 +454,37 @@ function renderResults(view, res) {
 			info.appendChild(meta);
 			row.appendChild(info);
 
-			var actions = E('div', { 'class': 'rrws-card-actions', style: 'flex:0 0 auto' });
+			var actions = E('div', { 'class': 'rrws-card-actions' });
 			var formats = exportFormats();
-			formats.forEach(function(f, i) {
-				var btn = E('button', { 'class': 'btn cbi-button' + (i === 0 ? ' cbi-button-action' : ''),
-					style: 'font-size:12px' }, f[1]);
-				btn.addEventListener('click', function() {
-					btn.disabled = true;
-					fmt.renderConfig(r.endpoint, f[0]).then(function(text) {
-						var blob = new Blob([text], { type: f[2] });
-						var link = document.createElement('a');
-						link.href = URL.createObjectURL(blob);
-						link.download = 'rrws-' + r.endpoint.replace(/[^a-zA-Z0-9.-]/g, '_') + '.' + f[3];
-						link.click();
-						setTimeout(function() { URL.revokeObjectURL(link.href); }, 2000);
-					}).catch(function(e) {
-						ui.addNotification(null, E('p', {}, String(e.message || e)), 'error');
-					}).then(function() { btn.disabled = false; }, function() { btn.disabled = false; });
-				});
-				actions.appendChild(btn);
+			// One format picker instead of one button per format: the Android
+			// app also asks for the format on a separate screen, and seven
+			// buttons per row made the result text unreadable.
+			var fmtSel = E('select', { style: 'font-size:12px;max-width:100%' });
+			formats.forEach(function(f) {
+				var opt = E('option', { value: f[0] }, f[1]);
+				if (f[0] === formats[0][0]) opt.selected = true;
+				fmtSel.appendChild(opt);
 			});
+			actions.appendChild(fmtSel);
+			var dlBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', style: 'font-size:12px' }, 'Скачать конфиг');
+			dlBtn.addEventListener('click', function() {
+				var f = null;
+				formats.forEach(function(x) { if (x[0] === fmtSel.value) f = x; });
+				if (!f) return;
+				dlBtn.disabled = true;
+				fmt.renderConfig(r.endpoint, f[0]).then(function(text) {
+					downloadText(text, f[2], 'rrws-' + r.endpoint.replace(/[^a-zA-Z0-9.-]/g, '_') + '.' + f[3]);
+				}).catch(function(e) {
+					ui.addNotification(null, E('p', {}, String(e.message || e)), 'error');
+				}).then(function() { dlBtn.disabled = false; }, function() { dlBtn.disabled = false; });
+			});
+			actions.appendChild(dlBtn);
+
 			var masqueResult = String(fmt.getConf().proto || '').indexOf('masque') === 0;
 			var copyBtn = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px' },
 				masqueResult ? 'Скопировать JSON' : 'Скопировать .conf');
 			copyBtn.addEventListener('click', function() {
-				fmt.renderConfig(r.endpoint, masqueResult ? 'usque' : 'native').then(function(text) {
+				fmt.renderConfig(r.endpoint, formats[0][0]).then(function(text) {
 					fmt.copyText(text, copyBtn);
 				}).catch(function(e) {
 					ui.addNotification(null, E('p', {}, String(e.message || e)), 'error');
@@ -475,13 +504,6 @@ function renderResults(view, res) {
 					});
 			});
 			actions.appendChild(socksBtn);
-			var stopSocksBtn = E('button', { 'class': 'btn cbi-button cbi-button-reset', style: 'font-size:12px' }, 'Остановить SOCKS');
-			stopSocksBtn.addEventListener('click', function() {
-				rrwsRpc.callStopSocks().then(function() {
-					ui.addNotification(null, E('p', {}, 'SOCKS5 остановлен'), 'info');
-				});
-			});
-			actions.appendChild(stopSocksBtn);
 			row.appendChild(actions);
 
 			cardsBox.appendChild(row);
