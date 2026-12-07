@@ -109,6 +109,12 @@ function renderResults(view, res) {
 	var nodeList = Object.keys(nodeCounts).map(function(k) { return { code: k, n: nodeCounts[k] }; });
 	nodeList.sort(function(a, b) { return b.n - a.n || (a.code < b.code ? -1 : 1); });
 
+	// Clicking a node code filters the visible cards. This is the results-side
+	// counterpart of the node filters in the scan form, without losing the sort.
+	var nodeFilter = {};
+	var hasNodeFilter = false;
+	var nodeBtns = [];
+
 	// Collapse control lives with the title so it stays reachable when the
 	// list is long; the button label says what the click will do.
 	var left = E('div', { style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap' });
@@ -120,16 +126,42 @@ function renderResults(view, res) {
 	left.appendChild(toggleBtn);
 	left.appendChild(E('div', { style: 'font-weight:600' }, title));
 	if (nodeList.length) {
-		var nodesRow = E('div', { style: 'font-size:13px',
-			title: 'Узлы Cloudflare, на которые попали найденные эндпоинты (IATA-код города)' });
-		nodeList.forEach(function(x, i) {
-			if (i) nodesRow.appendChild(document.createTextNode('  '));
-			nodesRow.appendChild(E('span', { style: 'color:' + fmt.NODE_COLOR + ';font-weight:600' }, x.code));
-			// The count stays theme-coloured: the accent marks which node it is,
-			// and colouring the number too would make the row read as a solid
-			// block of yellow.
-			if (x.n > 1) nodesRow.appendChild(document.createTextNode(' ×' + x.n));
+		var nodesRow = E('div', { style: 'font-size:13px;display:flex;align-items:center;gap:6px;flex-wrap:wrap',
+			title: 'Нажмите на узел, чтобы оставить только его эндпоинты; повторное нажатие снимает фильтр' });
+		var paintNodes = function() {
+			nodeBtns.forEach(function(b) {
+				var on = !!nodeFilter[b._node];
+				b.style.color = on ? '#fff' : fmt.NODE_COLOR;
+				b.style.background = on ? '#16a34a' : 'transparent';
+				b.style.borderColor = on ? '#16a34a' : 'transparent';
+				b.style.fontWeight = '600';
+			});
+		};
+		nodeList.forEach(function(x) {
+			var b = E('button', {
+				'class': 'btn cbi-button',
+				style: 'font-size:12px;padding:1px 6px;border:1px solid transparent',
+				title: 'Фильтр по узлу ' + x.code
+			}, x.code + (x.n > 1 ? ' ×' + x.n : ''));
+			b._node = x.code;
+			b.addEventListener('click', function() {
+				if (nodeFilter[x.code]) delete nodeFilter[x.code];
+				else nodeFilter[x.code] = true;
+				hasNodeFilter = Object.keys(nodeFilter).length > 0;
+				paintNodes();
+				renderCards();
+			});
+			nodeBtns.push(b);
+			nodesRow.appendChild(b);
 		});
+		var allBtn = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px;padding:1px 6px' }, 'Все узлы');
+		allBtn.addEventListener('click', function() {
+			nodeFilter = {};
+			hasNodeFilter = false;
+			paintNodes();
+			renderCards();
+		});
+		nodesRow.appendChild(allBtn);
 		left.appendChild(nodesRow);
 	}
 	head.appendChild(left);
@@ -373,15 +405,18 @@ function renderResults(view, res) {
 	var renderCards = function() {
 		while (cardsBox.firstChild) cardsBox.removeChild(cardsBox.firstChild);
 
+		// Node chips above filter the rows without touching the stored result,
+		// so switching a filter keeps the current sort and can be undone.
+		var rows = hasNodeFilter ? list.filter(function(r) { return nodeFilter[r.node || '']; }) : list;
 		var sorted;
 		if ((sortId === 'default' || sortId === 'speed') && measuredCount) {
 			// The run measured speed, so the measured endpoints lead the list -
 			var dirMul = (sortId === 'speed' ? sortDir : -1);
-			var head = list.filter(function(r) { return r.speed_measured; })
+			var head = rows.filter(function(r) { return r.speed_measured; })
 				.sort(function(a, b) { return dirMul * ((a.speed_mbps || 0) - (b.speed_mbps || 0)); });
-			sorted = head.concat(list.filter(function(r) { return !r.speed_measured; }));
+			sorted = head.concat(rows.filter(function(r) { return !r.speed_measured; }));
 		} else {
-			sorted = list.slice().sort(function(a, b) {
+			sorted = rows.slice().sort(function(a, b) {
 				// Direction is applied by each comparator, not by negating its
 				// result here. Negating the whole comparison also flipped the
 				// "unmeasured sinks to the bottom" rule, which is what put 515
