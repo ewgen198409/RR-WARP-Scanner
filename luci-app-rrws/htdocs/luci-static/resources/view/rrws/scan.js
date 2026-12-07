@@ -716,7 +716,19 @@ return view.extend({
 		var btnRow = E('div', { style: 'margin:14px 0' });
 		btnRow.appendChild(startBtn);
 		btnRow.appendChild(stopBtn);
-		var junkBtn = E('button', { 'class': 'btn cbi-button', style: 'margin-left:8px' }, 'Найти AWG-параметры');
+		sec.appendChild(btnRow);
+
+		// These are the Android app's Tools screen, not part of a normal scan.
+		// Give them their own labelled block so it is clear why they exist and
+		// why one of them is disabled for the current protocol.
+		var toolsBox = E('div', { 'class': 'cbi-section rrws-panel' });
+		toolsBox.appendChild(E('h3', {}, 'Инструменты поиска параметров'));
+		toolsBox.appendChild(E('p', { 'class': 'text-muted', style: 'font-size:13px;margin:4px 0 10px' },
+			'Если скан не находит рабочие эндпоинты, эти кнопки подбирают параметры, которые сеть пропускает. ' +
+			'Результат сохраняется в форму; обычный скан после этого запускается вручную.'));
+		var toolsRow = E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' });
+		var junkBtn = E('button', { 'class': 'btn cbi-button' }, 'Найти AWG-параметры');
+		junkBtn.title = 'Подбор Jc/Jmin/Jmax и I1 для AmneziaWG (аналог find-junk)';
 		junkBtn.addEventListener('click', function() {
 			self.collectAndSave().then(function() {
 				callFindJunk().then(function(r) {
@@ -725,8 +737,9 @@ return view.extend({
 				});
 			});
 		});
-		btnRow.appendChild(junkBtn);
-		var sniBtn = E('button', { 'class': 'btn cbi-button', style: 'margin-left:8px' }, 'Найти MASQUE SNI');
+		toolsRow.appendChild(junkBtn);
+		var sniBtn = E('button', { 'class': 'btn cbi-button' }, 'Найти MASQUE SNI');
+		sniBtn.title = 'Подбор SNI для MASQUE H3/H2 (аналог find-sni)';
 		sniBtn.addEventListener('click', function() {
 			self.collectAndSave().then(function() {
 				callFindSNI().then(function(r) {
@@ -735,7 +748,7 @@ return view.extend({
 				});
 			});
 		});
-		btnRow.appendChild(sniBtn);
+		toolsRow.appendChild(sniBtn);
 		var syncToolButtons = function() {
 			var p = protoSel.value || '';
 			junkBtn.disabled = !(p === 'awg' || p === 'awg31');
@@ -743,14 +756,15 @@ return view.extend({
 		};
 		protoSel.addEventListener('change', syncToolButtons);
 		syncToolButtons();
-		var stopToolBtn = E('button', { 'class': 'btn cbi-button cbi-button-reset', style: 'margin-left:8px' }, 'Остановить подбор');
+		var stopToolBtn = E('button', { 'class': 'btn cbi-button cbi-button-reset' }, 'Остановить подбор');
 		stopToolBtn.disabled = true;
 		stopToolBtn.addEventListener('click', function() {
 			callStopTool().then(function() { stopToolBtn.disabled = true; });
 		});
-		btnRow.appendChild(stopToolBtn);
+		toolsRow.appendChild(stopToolBtn);
 		this.stopToolBtn = stopToolBtn;
-		sec.appendChild(btnRow);
+		toolsBox.appendChild(toolsRow);
+		sec.appendChild(toolsBox);
 
 		// --- progress -----------------------------------------------------
 		var bar = E('div', { style: 'height:8px;background:#333;border-radius:4px;overflow:hidden;display:none' },

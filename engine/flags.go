@@ -777,7 +777,10 @@ func applyDNS(o *options) {
 	if o.dns == "" && !o.noDNS {
 		return
 	}
-	if o.conf == "" {
+	// render-config has no -conf: it renders to stdout, so there is no file
+	// whose absence -dns could invalidate. The LuCI exporter passes the DNS the
+	// scan actually used, and refusing it made every config export fail.
+	if o.conf == "" && os.Args[1] != "render-config" {
 		fmt.Fprintln(os.Stderr, "-dns and -no-dns need -conf FILE")
 		os.Exit(2)
 	}

@@ -56,8 +56,16 @@ function ubusCall(object, method, params) {
 	}).then(function(res) {
 		return res.json();
 	}).then(function(msg) {
-		// ubus wraps the payload as [rc, data]; rc 0 means success.
-		if (msg && msg.result) return msg.result[1];
+		// ubus wraps the payload as [rc, data]; rc 0 means success. A non-zero
+		// rc carries the handler's error object, which must reach the caller
+		// instead of turning every failure into the same generic message.
+		if (msg && msg.result) {
+			var rc = msg.result[0];
+			var data = msg.result[1];
+			if (rc === 0) return data;
+			var detail = data && (data.error || data.message);
+			throw new Error(detail ? String(detail) : ('ubus ' + object + '.' + method + ' failed (rc=' + rc + ')'));
+		}
 		throw new Error('ubus ' + object + '.' + method + ' failed');
 	});
 }
