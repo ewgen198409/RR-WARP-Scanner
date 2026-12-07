@@ -1,11 +1,14 @@
 'use strict';
 'require baseclass';
+// Declare this statically: LuCI's module loader turns the directive into a
+// real binding. A runtime require('...') call is not available in this build
+// and threw "require is not defined" when exporting a config.
+'require view.rrws.rpc as rpc';
 
 // Formatting and small builders shared by the account table and the result
-// cards: .conf generation, copy-to-clipboard, coloured metrics, Telegram badge.
+// cards: config export, copy-to-clipboard, coloured metrics, Telegram badge.
 
 var TG_TOTAL = 5;
-var rpcModule = null;
 
 // Account data (keys, addresses, obfuscation settings) the .conf is built from.
 var confData = null;
@@ -117,7 +120,6 @@ return baseclass.extend({
 	getConf: function() { return confData || {}; },
 	copyText: copyText,
 	renderConfig: function(endpoint, format) {
-		if (!rpcModule) rpcModule = require('view.rrws.rpc');
 		var d = confData || {};
 		var args = {
 			endpoint: endpoint, format: format || 'native', proto: d.proto || 'awg',
@@ -136,7 +138,7 @@ return baseclass.extend({
 			awg31_disable_cookies: !!d.disable_cookies,
 			awg31_random_trailers: d.random_trailers !== false && d.random_trailers !== 0
 		};
-		return rpcModule.callRenderConfig(args).then(function(res) {
+		return rpc.callRenderConfig(args).then(function(res) {
 			if (!res || res.error) throw new Error(res && res.error || 'Не удалось сгенерировать конфигурацию');
 			return res.content || '';
 		});

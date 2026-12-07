@@ -885,10 +885,10 @@ return view.extend({
 		// A silently-empty payload here means the widget registry was not filled:
 		// log it so a future regression is visible instead of looking like a
 		// successful save.
-		if (window.console && (!payload.exclude || !payload.exclude.length) &&
-		    (!payload.exclude_nodes || !payload.exclude_nodes.length)) {
-			console.warn('rrws: saving with no subnet/node selection', payload);
-		}
+		// Empty exclusion lists are a perfectly valid user choice. Only warn
+		// when the dropdown widgets were never registered at all.
+		if (window.console && (!dropdowns.subnets || !dropdowns.excludeNodes))
+			console.warn('rrws: saving before the exclusion widgets were created', payload);
 		return callSaveSettings(payload);
 	},
 
