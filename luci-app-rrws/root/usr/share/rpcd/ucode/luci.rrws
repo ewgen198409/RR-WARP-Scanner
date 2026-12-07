@@ -636,9 +636,12 @@ function build_scan_args(s) {
 
 	// obfuscation
 	const awg = s.proto == 'awg' || s.proto == 'awg31';
-	if (awg && s.gen_i1) push(args, '--gen-i1', s.gen_i1);
-	if (awg && s.auto_i1) push(args, '--auto-i1');
+	// -gen-i1 and an explicit -i1 describe the same init packet and the engine
+	// rejects the pair. A concrete I1 (typed or returned by find-junk) wins;
+	// auto-I1 only makes sense when no concrete packet was chosen.
+	if (awg && s.gen_i1 && !s.i1) push(args, '--gen-i1', s.gen_i1);
 	if (awg && s.i1) push(args, '--i1', s.i1);
+	if (awg && s.auto_i1 && !s.i1) push(args, '--auto-i1');
 	if (awg && s.i1_sni && s.gen_i1) push(args, '--i1-sni', s.i1_sni);
 	if (awg && s.jc != null) push(args, '-jc', '' + s.jc);
 	if (awg && s.jmin != null) push(args, '-jmin', '' + s.jmin);
@@ -698,7 +701,7 @@ function run_tool(req, kind) {
 	if (s.masque_sni) push(args, '--masque-sni', s.masque_sni);
 	if (kind == 'find-junk') {
 		push(args, '--threshold', '95');
-		if (s.gen_i1) push(args, '--gen-i1', s.gen_i1);
+		if (s.gen_i1 && !s.i1) push(args, '--gen-i1', s.gen_i1);
 		if (s.i1) push(args, '--i1', s.i1);
 	} else {
 		push(args, '--threshold', '70');

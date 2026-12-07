@@ -794,7 +794,15 @@ return view.extend({
 								var input = root && root.querySelector('[name="' + p[0] + '"]');
 								if (input) input.value = p[1];
 							});
-							callSaveSettings({ jc: junk.jc, jmin: junk.jmin, jmax: junk.jmax, i1: junk.i1 || '' });
+							// The result is a concrete init packet: drop the generator
+							// and auto-I1, otherwise the next scan sends -gen-i1 and
+							// -i1 together and the engine refuses to start.
+							var gen = root && root.querySelector('[name="gen_i1"]');
+							if (gen) gen.value = '';
+							var auto = root && root.querySelector('[name="auto_i1"]');
+							if (auto) auto.checked = false;
+							callSaveSettings({ jc: junk.jc, jmin: junk.jmin, jmax: junk.jmax,
+								i1: junk.i1 || '', gen_i1: '', auto_i1: false });
 							ui.addNotification(null, E('p', {}, 'Найдены AWG-параметры: Jc=' + junk.jc + ', Jmin=' +
 								junk.jmin + ', Jmax=' + junk.jmax + '. Они сохранены.'), 'info');
 						})();
