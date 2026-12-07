@@ -491,7 +491,9 @@ return view.extend({
 		})));
 		var autoI1 = E('input', { type: 'checkbox', name: 'auto_i1' });
 		autoI1.checked = !!s.auto_i1;
-		sec.appendChild(f('', chkLabel(autoI1, ' Автоматически перебрать встроенные I1-профили при скане')));
+		sec.appendChild(f('', chkLabel(autoI1, ' Авто-перебор I1 (только init packet)')));
+		sec.appendChild(E('div', { 'class': 'text-muted', style: 'font-size:12px;margin:-4px 0 10px 230px' },
+			'Перебирает только первый пакет. Jc/Jmin/Jmax и SNI не подбирает — для этого есть инструменты ниже.'));
 
 		// Keep the two switches honest with each other: the count is meaningless
 		// without the probe, and the filter without the probe has nothing to
@@ -721,7 +723,11 @@ return view.extend({
 		// These are the Android app's Tools screen, not part of a normal scan.
 		// Give them their own labelled block so it is clear why they exist and
 		// why one of them is disabled for the current protocol.
-		var toolsBox = E('div', { 'class': 'cbi-section rrws-panel' });
+		// Collapsed by default: a normal scan does not need these, and showing
+		// them unconditionally made the page look like a required step.
+		var toolsWrap = E('details', { 'class': 'rrws-disclosure', style: 'margin:14px 0' });
+		toolsWrap.appendChild(E('summary', {}, 'Инструменты поиска параметров (если обычный скан не помогает)'));
+		var toolsBox = E('div', { 'class': 'cbi-section rrws-panel', style: 'margin-top:8px' });
 		toolsBox.appendChild(E('h3', {}, 'Инструменты поиска параметров'));
 		toolsBox.appendChild(E('p', { 'class': 'text-muted', style: 'font-size:13px;margin:4px 0 10px' },
 			'Если скан не находит рабочие эндпоинты, эти кнопки подбирают параметры, которые сеть пропускает. ' +
@@ -778,7 +784,9 @@ return view.extend({
 		this.toolStatusEl = toolStatusEl;
 		this.toolBarEl = toolBar;
 		this.toolLogEl = toolLog;
-		sec.appendChild(toolsBox);
+		this.toolsWrap = toolsWrap;
+		toolsWrap.appendChild(toolsBox);
+		sec.appendChild(toolsWrap);
 
 		// --- progress -----------------------------------------------------
 		var bar = E('div', { style: 'height:8px;background:#333;border-radius:4px;overflow:hidden;display:none' },
@@ -818,6 +826,8 @@ return view.extend({
 
 	pollTool: function(kind) {
 		var self = this;
+		// A running search has to be visible even if the block was collapsed.
+		if (this.toolsWrap) this.toolsWrap.open = true;
 		if (this.stopToolBtn) this.stopToolBtn.disabled = false;
 		var label = kind === 'find-junk' ? 'Поиск AWG-параметров' : 'Поиск MASQUE SNI';
 		var showTool = function(st) {
