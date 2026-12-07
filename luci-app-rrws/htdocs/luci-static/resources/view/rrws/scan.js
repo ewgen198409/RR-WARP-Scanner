@@ -111,8 +111,10 @@ return view.extend({
 		// --- scan ---------------------------------------------------------
 		wrap.appendChild(this.renderScan(s, res0));
 
-		// Android has no separate log screen; engine diagnostics stay on the
-		// router (logread) and are not part of this page.
+		// Router diagnostics are useful here: logread is not reachable from the
+		// browser, so keep the merged log pane on the page.
+		wrap.appendChild(this.renderLog());
+		self.startLogAutoRefresh();
 		self.resumeScan();
 
 		return wrap;
