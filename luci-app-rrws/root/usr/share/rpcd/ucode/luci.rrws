@@ -629,9 +629,10 @@ function build_scan_args(s) {
 	if (s.preset == 'standard') { sample = 5; full = 0; tunPing = 0; }
 	else if (s.preset == 'durable') { sample = 5; full = 0; tunPing = 1; pings = 10; }
 	else if (s.preset == 'full') { full = 1; tunPing = 1; pings = 10; }
-	// Android's resolver raises the echo burst when a ping target is set,
-	// instead of silently dropping --ping-target on a run without -P.
-	if (s.ping_target && pings <= 0) { tunPing = 1; pings = 10; }
+	// Android's resolver turns on the echo burst when a ping target is set.
+	// Our echo-count field defaults to 10 even on Standard, so compare against
+	// 10 rather than 0 - otherwise a saved count would silently drop the target.
+	if (s.ping_target) { tunPing = 1; if (pings < 10) pings = 10; }
 	const isMasque = s.proto == 'masque' || s.proto == 'masque-h2';
 
 	push(args, '-p', s.proto);
