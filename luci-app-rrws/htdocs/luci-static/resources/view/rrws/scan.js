@@ -509,6 +509,19 @@ return view.extend({
 			pingTargetRow.style.opacity = on ? '1' : '.5';
 		};
 		tpChk.addEventListener('change', syncTpUi);
+		// Android's resolver turns on the burst and raises it to 10 echoes when
+		// the ping target is filled. Without that the value was simply dropped.
+		var targetInput = pingTargetRow.querySelector('input');
+		if (targetInput) targetInput.addEventListener('change', function() {
+			var countInput = tpCountRow.querySelector('input');
+			var count = countInput ? parseInt(countInput.value, 10) : 0;
+			if (this.value.trim()) {
+				tpChk.checked = true;
+				if (countInput && (!(count > 0) || count < 10)) countInput.value = '10';
+				if (self.scanPreset === 'standard') self.scanPreset = 'custom';
+			}
+			syncTpUi();
+		});
 		syncTpUi();
 
 		// --- exclusions: checkbox dropdowns, not free-text IATA entry -------
@@ -632,14 +645,34 @@ return view.extend({
 		};
 		protoSel.addEventListener('change', syncAWGFields);
 		syncAWGFields();
-		advBody.appendChild(f('Только порт', num('port', s.port, 0, 65535, 90, '0 — искать автоматически; иначе 1–65535')));
+		var portRow = f('Только порт', num('port', s.port, 0, 65535, 90, '0 — искать автоматически; иначе 1–65535'));
+		var portInput = portRow.querySelector('input');
 		var sweepSel = E('select', { name: 'sweep_ports' });
 		[['', 'Без перебора портов'], ['open', 'Все доступные порты'], ['all', 'Все известные порты (медленно)']].forEach(function(o) {
 			var opt = E('option', { value: o[0] }, o[1]);
 			opt.selected = (s.sweep_ports || '') === o[0];
 			sweepSel.appendChild(opt);
 		});
-		advBody.appendChild(f('Перебор портов', sweepSel));
+		var sweepRow = f('Перебор портов', sweepSel);
+		advBody.appendChild(portRow);
+		advBody.appendChild(sweepRow);
+		// Android clears the fixed port when a sweep is chosen and hides both
+		// controls for MASQUE. Keep the same invariants here: a stale value in
+		// the settings must not silently change the search.
+		var syncPortFields = function() {
+			var masque = (protoSel.value || '').indexOf('masque') === 0;
+			if (masque) {
+				sweepSel.value = '';
+				if (portInput) portInput.value = '0';
+			} else if (sweepSel.value && portInput) {
+				portInput.value = '0';
+			}
+			sweepRow.style.display = masque ? 'none' : '';
+			portRow.style.display = (masque || sweepSel.value) ? 'none' : '';
+		};
+		protoSel.addEventListener('change', syncPortFields);
+		sweepSel.addEventListener('change', syncPortFields);
+		syncPortFields();
 
 		var fullChk = E('input', { type: 'checkbox', name: 'full' });
 		if (s.full) fullChk.checked = true;
@@ -656,8 +689,12 @@ return view.extend({
 		var spSection = E('div', { 'class': 'cbi-section rrws-panel' });
 		spSection.appendChild(E('h3', {}, 'Тест скорости'));
 		spSection.appendChild(E('p', { 'class': 'text-muted', style: 'margin:2px 0 8px 0' },
-			'Замер download внутри туннеля, по одному эндпоинту за раз. Включается сам, когда ниже ' +
-			'выбран «Лучший по скорости»; при выборе «Пинг» не проводится.'));
+			'Замер download внутри туннеля, по одному эндпоинту за раз. Как в Android: отдельный ' +
+			'переключатель плюс автоматический запуск при выборе «Лучший по скорости».'));
+
+		var speedChk = E('input', { type: 'checkbox', name: 'speed' });
+		speedChk.checked = !!s.speed || (s.best_by || 'ping') === 'speed';
+		spSection.appendChild(f('', chkLabel(speedChk, ' Измерять скорость внутри туннеля')));
 
 		spSection.appendChild(f('MTU', num('mtu', s.mtu == null ? 1280 : s.mtu, 576, 1500, 80,
 			'1280 — рекомендуемое; 0 — не указывать MTU в конфиге', true)));
@@ -671,6 +708,14 @@ return view.extend({
 			bestBySel.appendChild(opt);
 		});
 		spSection.appendChild(f('Выбирать лучший по', bestBySel));
+		// Required by the ranking choice: the switch is checked and locked,
+		// exactly like the Android screen's speedTest when bestBy == speed.
+		var syncSpeed = function() {
+			if (bestBySel.value === 'speed') speedChk.checked = true;
+			speedChk.disabled = bestBySel.value === 'speed';
+		};
+		bestBySel.addEventListener('change', syncSpeed);
+		syncSpeed();
 
 		sec.appendChild(spSection);
 
@@ -958,9 +1003,9 @@ return view.extend({
 			tg: c('tg'),
 			tun_ping: c('tun_ping'),
 			tun_ping_count: parseInt(g('tun_ping_count'), 10) || 10,
-			// The ranking choice decides whether to measure speed: no extra switch.
 			full: c('full'), ipv6: c('ipv6'),
-			speed: (g('best_by') || 'ping') === 'speed',
+			// An explicit switch, or the ranking choice that requires it.
+			speed: c('speed') || (g('best_by') || 'ping') === 'speed',
 			exclude_nodes: checkListValues(dropdowns.excludeNodes),
 			include_nodes: checkListValues(dropdowns.includeNodes),
 			include_countries: countries('include_countries'),

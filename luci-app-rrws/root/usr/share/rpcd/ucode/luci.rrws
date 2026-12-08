@@ -629,6 +629,10 @@ function build_scan_args(s) {
 	if (s.preset == 'standard') { sample = 5; full = 0; tunPing = 0; }
 	else if (s.preset == 'durable') { sample = 5; full = 0; tunPing = 1; pings = 10; }
 	else if (s.preset == 'full') { full = 1; tunPing = 1; pings = 10; }
+	// Android's resolver raises the echo burst when a ping target is set,
+	// instead of silently dropping --ping-target on a run without -P.
+	if (s.ping_target && pings <= 0) { tunPing = 1; pings = 10; }
+	const isMasque = s.proto == 'masque' || s.proto == 'masque-h2';
 
 	push(args, '-p', s.proto);
 	if (tunPing) {
@@ -641,10 +645,13 @@ function build_scan_args(s) {
 	else push(args, '-n', '' + sample);
 	push(args, '-t', '' + s.timeout);
 	push(args, '-jt', '' + s.jobs);
-	// A port sweep and a pinned port contradict each other; sweeping wins, as
-	// in the Android form.
-	if (s.sweep_ports) push(args, '--sweep-ports', s.sweep_ports);
-	else if (s.port) push(args, '--port', '' + s.port);
+	// Android hides and clears the fixed port as soon as a sweep mode is
+	// chosen, and hides both controls for MASQUE. Mirror that here so a stale
+	// value in the settings can never change - or break - the run.
+	if (!isMasque) {
+		if (s.sweep_ports) push(args, '--sweep-ports', s.sweep_ports);
+		else if (s.port) push(args, '--port', '' + s.port);
+	}
 	// One target only: Android has no subnet-exclusion rewrite.
 	if (s.custom_target) push(args, '--target', s.custom_target);
 	if (s.ipv6) push(args, '-6');
@@ -653,13 +660,19 @@ function build_scan_args(s) {
 	// -ping-target needs -P; saving it with the probe off used to abort the run.
 	if (tunPing && s.ping_target) push(args, '--ping-target', s.ping_target);
 	if (s.best_by && s.best_by != 'ping') push(args, '--best-by', s.best_by);
-	if (s.masque_sni) push(args, '--masque-sni', s.masque_sni);
-	if (s.masque_attempts) push(args, '--masque-attempts', '' + s.masque_attempts);
-	// Speed measurement follows the ranking choice alone: "speed" measures it,
-	// "ping" does not. A stale speed flag in the settings is ignored.
-	if (s.best_by == 'speed') push(args, '--speed');
+	if (isMasque) {
+		if (s.masque_sni) push(args, '--masque-sni', s.masque_sni);
+		if (s.masque_attempts) push(args, '--masque-attempts', '' + s.masque_attempts);
+	}
+	// Like Android: the explicit switch OR "best by speed" runs the test.
+	if (s.speed || s.best_by == 'speed') push(args, '--speed');
 
-	// node/country filters
+	// Node/country filters have no meaning for MASQUE; Android rejects the
+	// combination before the engine sees it instead of failing at flag parse.
+	if (isMasque && (length(s.include_nodes) || length(s.include_countries) ||
+	                 length(s.exclude_nodes) || length(s.exclude_countries)))
+		return { error: 'node and country filters do not apply to MASQUE' };
+
 	if (length(s.include_nodes)) push(args, '--node', join_list(s.include_nodes, ','));
 	if (length(s.include_countries)) push(args, '--country', join_list(s.include_countries, ','));
 	if (length(s.exclude_countries)) push(args, '--exclude-country', join_list(s.exclude_countries, ','));
@@ -735,9 +748,10 @@ function run_tool(req, kind) {
 	if (s.masque_sni) push(args, '--masque-sni', s.masque_sni);
 	if (kind == 'find-junk') {
 		push(args, '--threshold', '95');
-		// Android always varies the init packet while searching for junk.
-		if (!s.i1) push(args, '--gen-i1', 'random');
-		else push(args, '--i1', s.i1);
+		// Android always walks the built-in I1 profiles: an empty -i1 means
+		// "try them all", not "prepend a generated one". A concrete I1 from
+		// settings still wins, exactly as in the app.
+		if (s.i1) push(args, '--i1', s.i1);
 	} else {
 		push(args, '--threshold', '70');
 		if (s.masque_attempts) push(args, '--masque-attempts', '' + s.masque_attempts);
@@ -958,6 +972,7 @@ function scan_start(req) {
 	writefile(LOG, '');
 
 	let argv = build_scan_args(s);
+	if (argv.error) return argv;
 	// The "scan" subcommand is mandatory - the engine dispatches on argv[1] and
 	// answers "unknown command "-a"" without it.
 	let cmd = BIN + ' scan';
