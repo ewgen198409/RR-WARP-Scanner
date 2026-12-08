@@ -423,6 +423,13 @@ func setupSocksFlags(fs *flag.FlagSet, o *options) {
 	o.perSubnet = 1
 }
 
+// Junk parameters only reach a tunnel when an AmneziaWG run is built. Under
+// -through the scanned (inner) tunnels are the AWG ones, so their parameters
+// matter even though -proto names the outer WireGuard tunnel.
+func usesAWG(o options) bool {
+	return isAWGName(o.proto) || (o.through != "" && isAWGName(o.innerProto))
+}
+
 // Flags a command does not register stay at their zero value, so each step here
 // is a no-op for the commands it does not apply to.
 func applyCommonFlags(fs *flag.FlagSet, o *options) {
@@ -432,12 +439,12 @@ func applyCommonFlags(fs *flag.FlagSet, o *options) {
 		}
 		if strings.HasPrefix(f.value, "-") {
 			fmt.Fprintf(os.Stderr, "-%s needs a file name, got %q\n", f.name, f.value)
-			os.Exit(2)
+			exitWithCode(2)
 		}
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", fs.Arg(0))
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if awgI1 == i1Keyword {
 		awgI1 = ""
@@ -464,11 +471,11 @@ func applyCommonFlags(fs *flag.FlagSet, o *options) {
 	// -tun-ping-count 3, all of which -tun-ping-count 10 proved dead.
 	if o.tunPingCount > 0 && o.tunPingCount < minDurabilityPings {
 		fmt.Fprintf(os.Stderr, "-tun-ping-count must be at least %d: a shorter burst reports torn-down endpoints as working\n", minDurabilityPings)
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if o.port < 0 || o.port > 65535 {
 		fmt.Fprintln(os.Stderr, "-port must be between 1 and 65535")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	// A Telegram filter on a measurement nobody took would drop everything.
 	if o.tgOnly {
@@ -477,12 +484,12 @@ func applyCommonFlags(fs *flag.FlagSet, o *options) {
 	if o.genJunk {
 		if !isAWGName(o.proto) {
 			fmt.Fprintln(os.Stderr, "-gen-junk needs AmneziaWG: use -proto awg")
-			os.Exit(2)
+			exitWithCode(2)
 		}
 		applyGenJunk(fs)
 	}
 	applyGenI1(fs, o)
-	validateJunkParams()
+	validateJunkParams(fs, *o)
 	validateAWG31(fs, *o)
 	validateMTU(*o)
 	validateConfType(*o)
@@ -505,19 +512,19 @@ func validateThrough(fs *flag.FlagSet, o options) {
 	if o.through == "" {
 		if explicitFlags(fs)["inner-proto"] {
 			fmt.Fprintln(os.Stderr, "-inner-proto needs -through ADDR")
-			os.Exit(2)
+			exitWithCode(2)
 		}
 		return
 	}
 	for _, f := range []struct{ name, value string }{{"-proto", o.proto}, {"-inner-proto", o.innerProto}} {
 		if f.value != protoWG && !isAWGName(f.value) {
 			fmt.Fprintf(os.Stderr, "-through nests two WireGuard tunnels: %s must be %s, %s or %s, not %q\n", f.name, protoWG, protoAWG, protoAWG31, f.value)
-			os.Exit(2)
+			exitWithCode(2)
 		}
 	}
 	if _, err := parseEndpointSpec("-through", o.through); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
+		exitWithCode(2)
 	}
 }
 
@@ -541,7 +548,7 @@ func validateSNIProto(o options) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "find-sni searches a MASQUE SNI: -proto must be %s or %s, not %q\n", protoMASQUE, protoMASQUEH2, o.proto)
-	os.Exit(2)
+	exitWithCode(2)
 }
 
 func applyTarget(o *options) {
@@ -551,7 +558,7 @@ func applyTarget(o *options) {
 	targets, err := parseTargets(o.target)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	o.targets = targets
 	o.ipv6 = !targets[0].Addr().Is4()
@@ -576,7 +583,7 @@ func splitList(value, flagName string) []string {
 	}
 	if len(out) == 0 {
 		fmt.Fprintln(os.Stderr, flagName+" is empty")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	return out
 }
@@ -586,31 +593,31 @@ func applyGenI1(fs *flag.FlagSet, o *options) {
 	o.i1Explicit = explicit["i1"] || o.genI1 != ""
 	if o.autoI1 && !isAWGName(o.proto) {
 		fmt.Fprintln(os.Stderr, "-auto-i1 needs AmneziaWG")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if o.autoI1 && o.through != "" {
 		fmt.Fprintln(os.Stderr, "-auto-i1 does not support -through (WARP-in-WARP)")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 
 	if o.genI1 == "" {
 		if explicit["i1-sni"] {
 			fmt.Fprintln(os.Stderr, "-i1-sni needs -gen-i1 PROTO")
-			os.Exit(2)
+			exitWithCode(2)
 		}
 		return
 	}
 	if !isAWGName(o.proto) {
 		fmt.Fprintln(os.Stderr, "-gen-i1 needs AmneziaWG: use -proto awg")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if explicit["i1"] {
 		fmt.Fprintln(os.Stderr, "-gen-i1 and -i1 set the same init packet: drop one")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if err := regenI1(*o); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
+		exitWithCode(2)
 	}
 }
 
@@ -636,13 +643,28 @@ func explicitFlags(fs *flag.FlagSet) map[string]bool {
 	return set
 }
 
-func validateJunkParams() {
+func validateJunkParams(fs *flag.FlagSet, o options) {
 	fail := func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, "invalid junk params: "+format+"\n", args...)
-		os.Exit(2)
+		exitWithCode(2)
 	}
+	// The LuCI exporter passes --jc/--jmin/--jmax as 0 for WG and MASQUE even
+	// though only AWG tunnels carry junk. Zero is "not applicable" there, not
+	// an invalid packet count; validating it made every non-AWG export fail.
+	if !usesAWG(o) {
+		return
+	}
+	// Values the run actually uses must be sane, including ones coming from a
+	// config export rather than a scan. A negative size would wrap into a huge
+	// uint when the packet is built.
 	if awgJc < junkCountLimitMin || awgJc > junkCountLimitMax {
 		fail("-jc (%d) must be between %d and %d", awgJc, junkCountLimitMin, junkCountLimitMax)
+	}
+	if awgJmin < 0 {
+		fail("-jmin (%d) must be at least 0", awgJmin)
+	}
+	if awgJmax < 0 {
+		fail("-jmax (%d) must be at least 0", awgJmax)
 	}
 	if awgJmin > awgJmax {
 		fail("-jmin (%d) must be <= -jmax (%d)", awgJmin, awgJmax)
@@ -658,7 +680,7 @@ func validateAWG31(fs *flag.FlagSet, o options) {
 	for _, s := range awg31Specs() {
 		if explicit[s.long] && !uses {
 			fmt.Fprintf(os.Stderr, "-%s is an AmneziaWG 3.1 parameter: use -proto %s\n", s.long, protoAWG31)
-			os.Exit(2)
+			exitWithCode(2)
 		}
 	}
 	for _, p := range awg31Ranges {
@@ -668,7 +690,7 @@ func validateAWG31(fs *flag.FlagSet, o options) {
 		var r device.UintRange
 		if err := r.FromString(p.value); err != nil {
 			fmt.Fprintf(os.Stderr, "-%s %q must be N or MIN-MAX: %v\n", p.flag, p.value, err)
-			os.Exit(2)
+			exitWithCode(2)
 		}
 	}
 }
@@ -679,7 +701,7 @@ func validateMTU(o options) {
 	}
 	if o.mtu < mtuMin || o.mtu > mtuMax {
 		fmt.Fprintf(os.Stderr, "-mtu (%d) must be between %d and %d\n", o.mtu, mtuMin, mtuMax)
-		os.Exit(2)
+		exitWithCode(2)
 	}
 }
 
@@ -688,15 +710,15 @@ func validateMTU(o options) {
 func rejectBestConfStdout(o options) {
 	if o.best && o.conf == confStdout {
 		fmt.Fprintln(os.Stderr, "-best and -conf - both write to stdout: use one or the other")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if (o.jsonOut || o.streamJSON) && (o.best || o.conf == confStdout) {
 		fmt.Fprintln(os.Stderr, "-json/-stream-json writes to stdout: cannot combine with -best or -conf -")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if o.jsonOut && o.streamJSON {
 		fmt.Fprintln(os.Stderr, "-json and -stream-json: use one or the other")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 }
 
@@ -706,7 +728,7 @@ func validateBestBy(o *options) {
 	}
 	if !slices.Contains(bestKeys, o.bestBy) {
 		fmt.Fprintf(os.Stderr, "-best-by %q must be one of %s\n", o.bestBy, strings.Join(bestKeys, ", "))
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	bestBy = o.bestBy
 }
@@ -719,15 +741,15 @@ func validateSweepPorts(o options) {
 	}
 	if !slices.Contains(sweepModes, o.sweepPorts) {
 		fmt.Fprintf(os.Stderr, "-sweep-ports %q must be one of %s\n", o.sweepPorts, strings.Join(sweepModes, ", "))
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if o.port != 0 {
 		fmt.Fprintln(os.Stderr, "-sweep-ports and -port contradict each other: -port pins a single port")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if o.proto == protoMASQUE || o.proto == protoMASQUEH2 {
 		fmt.Fprintf(os.Stderr, "-sweep-ports does not apply to -proto %s: every MASQUE port is already its own result\n", o.proto)
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	sweepingPorts = true
 }
@@ -742,7 +764,7 @@ func applyPingTarget(o options) {
 	}
 	if !o.tunPingCheck && o.tunPingCount <= 0 {
 		fmt.Fprintln(os.Stderr, "-ping-target needs -tun-ping")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if addr, err := netip.ParseAddr(o.pingTarget); err == nil {
 		pingTarget = addr.String()
@@ -750,7 +772,7 @@ func applyPingTarget(o options) {
 	}
 	if strings.ContainsAny(o.pingTarget, ":/ ") {
 		fmt.Fprintf(os.Stderr, "-ping-target %q must be an IP address or a hostname\n", o.pingTarget)
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	pingTarget = o.pingTarget
 }
@@ -761,15 +783,15 @@ func validateConfType(o options) {
 	}
 	if !slices.Contains(confTypes, o.confType) {
 		fmt.Fprintf(os.Stderr, "-conf-type %q must be one of %s\n", o.confType, strings.Join(confTypes, ", "))
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if o.conf == "" && o.confType != confTypeNative && os.Args[1] != "render-config" {
 		fmt.Fprintln(os.Stderr, "-conf-type needs -conf FILE")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if o.tableOff && isMihomo(o.confType) {
 		fmt.Fprintf(os.Stderr, "-table-off does not apply to -conf-type %s: the client owns the routes\n", o.confType)
-		os.Exit(2)
+		exitWithCode(2)
 	}
 }
 
@@ -777,16 +799,22 @@ func applyDNS(o *options) {
 	if o.dns == "" && !o.noDNS {
 		return
 	}
-	// render-config has no -conf: it renders to stdout, so there is no file
-	// whose absence -dns could invalidate. The LuCI exporter passes the DNS the
-	// scan actually used, and refusing it made every config export fail.
-	if o.conf == "" && os.Args[1] != "render-config" {
+	// render-config has no -conf: it renders to stdout. scan records -dns in
+	// its JSON result instead of writing a config there; the LuCI page passes
+	// the DNS the scan actually used, and refusing it made scans with a filled
+	// DNS field die before starting. Only commands that write a config need
+	// -conf to be present.
+	cmd := ""
+	if len(os.Args) > 1 {
+		cmd = os.Args[1]
+	}
+	if o.conf == "" && cmd != "render-config" && cmd != "scan" {
 		fmt.Fprintln(os.Stderr, "-dns and -no-dns need -conf FILE")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if o.dns != "" && o.noDNS {
 		fmt.Fprintln(os.Stderr, "-dns and -no-dns contradict each other: drop one")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	if o.noDNS {
 		return
@@ -800,13 +828,13 @@ func applyDNS(o *options) {
 		}
 		if net.ParseIP(item) == nil {
 			fmt.Fprintf(os.Stderr, "-dns %q is not an IP address\n", item)
-			os.Exit(2)
+			exitWithCode(2)
 		}
 		servers = append(servers, item)
 	}
 	if len(servers) == 0 {
 		fmt.Fprintln(os.Stderr, "-dns is empty")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	o.dns = strings.Join(servers, ", ")
 }
@@ -905,7 +933,7 @@ func rejectMasqueFilters(o options) {
 	} {
 		if f.set {
 			fmt.Fprintf(os.Stderr, "%s does not apply to -proto %s: every MASQUE endpoint exits through the same node\n", f.name, o.proto)
-			os.Exit(2)
+			exitWithCode(2)
 		}
 	}
 }
@@ -913,6 +941,6 @@ func rejectMasqueFilters(o options) {
 func validateMasqueAttempts() {
 	if masqueAttempts < 1 {
 		fmt.Fprintln(os.Stderr, "-masque-attempts must be at least 1")
-		os.Exit(2)
+		exitWithCode(2)
 	}
 }

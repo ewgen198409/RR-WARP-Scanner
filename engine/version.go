@@ -127,26 +127,43 @@ func fetchLatestVersion(ctx context.Context) string {
 }
 
 func newerVersion(latest, current string) bool {
-	l, ok := parseSemver(latest)
+	l, ok := parseVersion(latest)
 	if !ok {
 		return false
 	}
-	c, ok := parseSemver(current)
+	c, ok := parseVersion(current)
 	if !ok {
 		return false
 	}
-	for i := range l {
-		if l[i] != c[i] {
-			return l[i] > c[i]
+	for i := range l.base {
+		if l.base[i] != c.base[i] {
+			return l.base[i] > c.base[i]
 		}
 	}
-	return false
+	// Packages carry x.y.z-rN; after r99 the base version is bumped. Comparing
+	// only the base made every new revision of the same release look "older".
+	return l.rev > c.rev
 }
 
-func parseSemver(v string) ([3]int, bool) {
-	var out [3]int
-	parts := strings.Split(strings.TrimPrefix(v, "v"), ".")
-	if len(parts) != len(out) {
+type parsedVersion struct {
+	base [3]int
+	rev  int
+}
+
+func parseVersion(v string) (parsedVersion, bool) {
+	var out parsedVersion
+	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "v"))
+	if i := strings.LastIndex(s, "-r"); i >= 0 {
+		rev, err := strconv.Atoi(s[i+2:])
+		// x.y.z-rN uses N in 1..99 (build.sh rejects r0 and r100 too).
+		if err != nil || rev < 1 {
+			return out, false
+		}
+		out.rev = rev
+		s = s[:i]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != len(out.base) {
 		return out, false
 	}
 	for i, p := range parts {
@@ -154,7 +171,7 @@ func parseSemver(v string) ([3]int, bool) {
 		if err != nil || n < 0 {
 			return out, false
 		}
-		out[i] = n
+		out.base[i] = n
 	}
 	return out, true
 }

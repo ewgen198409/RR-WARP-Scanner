@@ -159,17 +159,18 @@ func writeSocksBanner(w io.Writer, st conStyles, proxy, endpoint string, run pro
 }
 
 const (
-	socksVersion  = 5
-	socksNoAuth   = 0
-	socksConnect  = 1
-	socksUDPAssoc = 3
-	socksOK       = 0
-	socksRefused  = 5
-	socksBadCmd   = 7
-	socksIPv4     = 1
-	socksDomain   = 3
-	socksIPv6     = 4
-	socksPortSize = 2
+	socksVersion      = 5
+	socksNoAuth       = 0
+	socksNoAcceptable = 0xff
+	socksConnect      = 1
+	socksUDPAssoc     = 3
+	socksOK           = 0
+	socksRefused      = 5
+	socksBadCmd       = 7
+	socksIPv4         = 1
+	socksDomain       = 3
+	socksIPv6         = 4
+	socksPortSize     = 2
 	// Not -timeout: that one bounds a handshake on a direct path, while this covers
 	// the in-tunnel DNS lookup plus a TCP connect, both of which are slow through a
 	// nested tunnel.
@@ -368,8 +369,25 @@ func socksHandshake(rw io.ReadWriter) (byte, string, error) {
 	if head[0] != socksVersion {
 		return 0, "", fmt.Errorf("socks version %d", head[0])
 	}
-	if _, err := io.ReadFull(rw, make([]byte, head[1])); err != nil {
+	methods := make([]byte, head[1])
+	if _, err := io.ReadFull(rw, methods); err != nil {
 		return 0, "", err
+	}
+	// The proxy offers no authentication, but only choose it when the client
+	// actually listed it: replying 0 to a client that offered, say, only
+	// username/password makes it send credentials we will never read.
+	offered := false
+	for _, m := range methods {
+		if m == socksNoAuth {
+			offered = true
+			break
+		}
+	}
+	if !offered {
+		if _, err := rw.Write([]byte{socksVersion, socksNoAcceptable}); err != nil {
+			return 0, "", err
+		}
+		return 0, "", fmt.Errorf("socks client offered no acceptable auth method")
 	}
 	if _, err := rw.Write([]byte{socksVersion, socksNoAuth}); err != nil {
 		return 0, "", err

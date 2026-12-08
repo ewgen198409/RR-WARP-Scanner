@@ -58,7 +58,10 @@ fi
 # Version scheme: x.y.z-rN, N in 1..99; after r99 bump x.y.z and reset to r1.
 next_version() {
 	local cur="$1" base r a b c
-	if [ -z "$cur" ]; then echo "0.3.1-r3"; return; fi
+	if [ -z "$cur" ]; then
+		echo "ERROR: cannot derive a version from an empty $STATE" >&2
+		return 1
+	fi
 	base="${cur%-r*}"
 	r="${cur##*-r}"
 	if [ "$r" -lt 99 ] 2>/dev/null; then
@@ -81,11 +84,24 @@ else
 	FMT="ipk"; VERSION=""
 fi
 if [ -z "$VERSION" ]; then
-	PREV=""
-	[ -f "$STATE" ] && PREV=$(cat "$STATE")
+	# Never invent a version: an r3 fallback would overwrite a lost version.txt
+	# with a number unrelated to the r1 reset scheme documented in README.
+	if [ ! -s "$STATE" ]; then
+		echo "ERROR: $STATE is missing or empty. Pass a version explicitly (e.g. ./build.sh 0.3.1-r1) or restore the file." >&2
+		exit 1
+	fi
+	PREV=$(cat "$STATE")
 	VERSION=$(next_version "$PREV")
 fi
 case "$FMT" in ipk|apk|both) ;; *) echo "bad format: $FMT (ipk|apk|both)" >&2; exit 1;; esac
+
+# Both the version file and an explicit version (e.g. from a release tag) must
+# follow the scheme documented in README. Otherwise r100 or a bare x.y.z would
+# silently ship a package the r99 reset rule can never derive from.
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-r([1-9]|[1-9][0-9])$ ]]; then
+	echo "ERROR: bad version '$VERSION' (expected x.y.z-rN, N in 1..99)" >&2
+	exit 1
+fi
 
 echo "==> building $PKG_NAME $VERSION ($FMT, target $PKG_ARCH)"
 
@@ -110,14 +126,21 @@ esac
 echo "    toolchain: $("$GO_BIN_PATH" version) at $GO_BIN_PATH"
 
 # Source files arrive from a Windows mount with CRLF and 0777; a CRLF in a Go
-# file is a syntax error at the very first line.
-find "$ENGINE" -name '*.go' -type f -exec sed -i 's/\r$//' {} +
+# file is a syntax error at the very first line. Strip it in a throwaway copy:
+# sed -i on "$ENGINE" itself rewrites tracked sources on every build, dirtying
+# the working tree (and racing with anyone editing them in parallel).
+ENGINE_STAGE=$(mktemp -d)
+# One EXIT trap for both scratch trees: a second trap would replace this one
+# and leave the staged engine behind on every build.
+trap 'rm -rf "$ENGINE_STAGE" ${WORK:+"$WORK"}' EXIT
+cp -a "$ENGINE/." "$ENGINE_STAGE/"
+find "$ENGINE_STAGE" -name '*.go' -type f -exec sed -i 's/\r$//' {} +
 
 BIN_PATH="$ROOT_DIR/build/$GO_BIN-$GOARCH_TARGET"
 mkdir -p "$ROOT_DIR/build"
 echo "    cross-compiling engine -> linux/$GOARCH_TARGET (static, no cgo)"
 (
-	cd "$ENGINE"
+	cd "$ENGINE_STAGE"
 	env $GO_ENV go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
 		-o "$BIN_PATH" .
 )
@@ -177,7 +200,6 @@ fi
 
 # ------------------------------------------------------------- 2. package ----
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
 
 cp -a "$SRC/root/." "$WORK/pkg/"
 mkdir -p "$WORK/pkg/www"
@@ -304,8 +326,26 @@ build_apk() {
 [ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload 2>/dev/null
 rm -f /tmp/luci-indexcache* 2>/dev/null
 rm -rf /tmp/luci-modulecache 2>/dev/null
+
+# Same architecture self-check as in the ipk postinst: apk installs a package
+# built for another CPU just as happily, and the first scan then dies with
+# "Exec format error", which looks like a package that does nothing.
+ARCH_LOCAL=$(sed -n "s/^DISTRIB_ARCH='\(.*\)'/\1/p" /etc/openwrt_release 2>/dev/null)
+ENGINE_WORKS=no
+if [ -x /usr/bin/rrws ]; then
+	/usr/bin/rrws version >/dev/null 2>&1 && ENGINE_WORKS=yes
+fi
+logger -t rrws "installed: router arch ${ARCH_LOCAL:-unknown}, engine runs: $ENGINE_WORKS"
+if [ "$ENGINE_WORKS" != yes ]; then
+	logger -t rrws "WARNING: engine does not run on this architecture; package built for aarch64_cortex-a53"
+	logger -t rrws "  check manually: /usr/bin/rrws version"
+	logger -t rrws "  free on /overlay: $(df -h /overlay 2>/dev/null | tail -1)"
+fi
 exit 0
 EOF
+	# The quoted heredoc keeps the runtime shell variables intact; only the
+	# build-time target name is substituted here.
+	sed -i "s/package built for aarch64_cortex-a53/package built for ${PKG_ARCH}/" "$SCRIPTS/post-install"
 	cat > "$SCRIPTS/pre-deinstall" <<'EOF'
 #!/bin/sh
 killall rrws 2>/dev/null

@@ -39,25 +39,30 @@ type luciJSONConf struct {
 	// MASQUE has no .conf: the exported file is usque's config.json, and the
 	// SNI is what let the tunnel through. Record it so an export reproduces the
 	// tested run instead of falling back to the client's default.
-	MASQUESNI      string `json:"masque_sni,omitempty"`
-	JC             int    `json:"jc"`
-	JMin           int    `json:"jmin"`
-	JMax           int    `json:"jmax"`
-	I1             string `json:"i1"`
-	AWG31Padding   string `json:"awg31_padding,omitempty"`
-	AWG31Rekey     string `json:"awg31_rekey_after,omitempty"`
-	AWG31RekeyTO   string `json:"awg31_rekey_timeout,omitempty"`
-	AWG31Reject    string `json:"awg31_reject_after,omitempty"`
-	AWG31KeepTO    string `json:"awg31_keepalive_timeout,omitempty"`
-	AWG31MaxHS     string `json:"awg31_max_handshakes,omitempty"`
-	DisableCookies bool   `json:"disable_cookies,omitempty"`
-	RandomTrailers bool   `json:"random_trailers,omitempty"`
+	MASQUESNI    string `json:"masque_sni,omitempty"`
+	JC           int    `json:"jc"`
+	JMin         int    `json:"jmin"`
+	JMax         int    `json:"jmax"`
+	I1           string `json:"i1"`
+	AWG31Padding string `json:"awg31_padding,omitempty"`
+	AWG31Rekey   string `json:"awg31_rekey_after,omitempty"`
+	AWG31RekeyTO string `json:"awg31_rekey_timeout,omitempty"`
+	AWG31Reject  string `json:"awg31_reject_after,omitempty"`
+	AWG31KeepTO  string `json:"awg31_keepalive_timeout,omitempty"`
+	AWG31MaxHS   string `json:"awg31_max_handshakes,omitempty"`
+	// No omitempty: a recorded false is a result ("the scan ran with cookies
+	// enabled"), not the absence of one. With omitempty conf_base in LuCI
+	// mistook it for "not recorded" and overwrote it with the form value.
+	DisableCookies bool `json:"disable_cookies"`
+	RandomTrailers bool `json:"random_trailers"`
 	// The rest of the interface, so LuCI can export exactly what the run used
 	// instead of guessing from the current form. IPv6 in particular changes
 	// Address and AllowedIPs.
-	Address    string `json:"address,omitempty"`
-	DNS        string `json:"dns,omitempty"`
-	MTU        int    `json:"mtu,omitempty"`
+	Address string `json:"address,omitempty"`
+	DNS     string `json:"dns,omitempty"`
+	// 0 means "engine default, do not write MTU"; it must survive the JSON
+	// round-trip, otherwise the exported config gains a wrong MTU line.
+	MTU        int    `json:"mtu"`
 	Keepalive  int    `json:"keepalive,omitempty"`
 	AllowedIPs string `json:"allowed_ips,omitempty"`
 }
@@ -153,7 +158,7 @@ func jsonFromPhaseOpts(ph phaseResult, o options) luciJSONReport {
 			// speed is only set by the -speed phase; leave it unmeasured
 			// otherwise so the UI can tell "0 Mbit" from "not tested".
 			SpeedMbps:     r.speed,
-			SpeedMeasured: r.speed > 0,
+			SpeedMeasured: r.speedMeasured,
 			Probed:        r.ok,
 			Torn:          r.ok && !r.durable,
 			TGSeen:        r.tgSeen,

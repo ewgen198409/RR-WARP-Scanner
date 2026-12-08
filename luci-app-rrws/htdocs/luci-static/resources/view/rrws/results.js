@@ -25,37 +25,6 @@ function exportFormats() {
 	return list;
 }
 
-// Parameters a SOCKS5 tunnel must use: the ones the scan actually tested.
-// A proxy built from current form values can fail on exactly the endpoint the
-// page just found working.
-function socksArgs(endpoint, port) {
-	var d = fmt.getConf() || {};
-	var proto = d.proto || 'awg';
-	var args = { endpoint: endpoint, port: port, proto: proto };
-	if (String(proto).indexOf('masque') === 0) {
-		args.masque_sni = d.masque_sni || '';
-	} else {
-		args.i1 = d.i1 || '';
-		// confBase emits these as strings; rpcd wants integers.
-		args.jc = parseInt(d.jc, 10) || 0;
-		args.jmin = parseInt(d.jmin, 10) || 0;
-		args.jmax = parseInt(d.jmax, 10) || 0;
-		args.mtu = parseInt(d.mtu, 10) || 0;
-		args.dns = d.dns || '';
-		if (proto === 'awg31') {
-			args.awg31_padding = d.awg31_padding || '';
-			args.awg31_rekey_after = d.awg31_rekey_after || '';
-			args.awg31_rekey_timeout = d.awg31_rekey_timeout || '';
-			args.awg31_reject_after = d.awg31_reject_after || '';
-			args.awg31_keepalive_timeout = d.awg31_keepalive_timeout || '';
-			args.awg31_max_handshakes = d.awg31_max_handshakes || '';
-			args.awg31_disable_cookies = !!d.disable_cookies;
-			args.awg31_random_trailers = d.random_trailers !== false && d.random_trailers !== 0;
-		}
-	}
-	return args;
-}
-
 function downloadText(text, mime, name) {
 	var blob = new Blob([text], { type: mime });
 	var link = document.createElement('a');
@@ -171,8 +140,7 @@ function renderResults(view, res) {
 
 	if (list.length) {
 		// Global actions follow the Android app's report menu: export the report
-		// as text or JSON, and stop the loopback SOCKS server from one place
-		// instead of repeating a button on every result card.
+		// as text or JSON, then clear the results.
 		var actions = E('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' });
 		var txtBtn = E('button', { 'class': 'btn cbi-button' }, 'Отчёт .txt');
 		txtBtn.addEventListener('click', function() {
@@ -189,14 +157,6 @@ function renderResults(view, res) {
 			});
 		});
 		actions.appendChild(jsonBtn);
-		var stopSocksBtn = E('button', { 'class': 'btn cbi-button' }, 'Остановить SOCKS');
-		stopSocksBtn.addEventListener('click', function() {
-			rrwsRpc.callStopSocks().then(function() {
-				ui.addNotification(null, E('p', {}, 'SOCKS5 остановлен'), 'info');
-			});
-		});
-		actions.appendChild(stopSocksBtn);
-
 		// Destructive, so one confirmation guards it: a misclick must not wipe
 		// a full-pool result worth a long scan.
 		var delBtn = E('button', { 'class': 'btn cbi-button cbi-button-remove' }, 'Удалить результаты');
@@ -433,12 +393,20 @@ function renderResults(view, res) {
 			});
 		}
 
-		// "ЛУЧШИЙ" follows the sort: it marks the first row in the order shown
+		// "ЛУЧШИЙ" follows the sort: it marks the first row in the order shown.
+		// When speed was measured the head above is ordered by its own speed
+		// comparator, so bestOf() on that reordered array would pick a row from
+		// a different order. Use the head's first row for those sorts instead.
 		var bestIdx = -1;
-		for (var si = 0; si < SORTS.length; si++) {
-			if (SORTS[si].id !== sortId) continue;
-			bestIdx = SORTS[si].bestOf(sorted);
-			break;
+		if ((sortId === 'default' || sortId === 'speed') && measuredCount &&
+		    sorted.length && sorted[0].speed_measured) {
+			bestIdx = 0;
+		} else {
+			for (var si = 0; si < SORTS.length; si++) {
+				if (SORTS[si].id !== sortId) continue;
+				bestIdx = SORTS[si].bestOf(sorted);
+				break;
+			}
 		}
 
 		sorted.forEach(function(r, i) {
@@ -588,19 +556,6 @@ function renderResults(view, res) {
 				showBtn.textContent = 'Показать конфиг';
 			});
 
-			var socksBtn = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px' }, 'SOCKS5');
-			socksBtn.addEventListener('click', function() {
-				var port = parseInt(window.prompt('Локальный порт SOCKS5', '1080') || '1080', 10);
-				if (!(port >= 1 && port <= 65535)) return;
-				rrwsRpc.callStartSocks(socksArgs(r.endpoint, port))
-					.then(function(res) {
-						if (res && res.error) throw new Error(res.error);
-						ui.addNotification(null, E('p', {}, 'SOCKS5 запущен: socks5h://127.0.0.1:' + port), 'info');
-					}).catch(function(e) {
-						ui.addNotification(null, E('p', {}, String(e.message || e)), 'error');
-					});
-			});
-			actions.appendChild(socksBtn);
 			row.appendChild(actions);
 			row.appendChild(preview);
 

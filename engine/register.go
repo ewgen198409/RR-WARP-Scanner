@@ -285,8 +285,8 @@ func doJSONAs(ctx context.Context, client *http.Client, method, urlStr, token, u
 	return respBody, nil
 }
 
-func apiReachable(client *http.Client) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), apiReachTimeout)
+func apiReachable(ctx context.Context, client *http.Client) bool {
+	ctx, cancel := context.WithTimeout(ctx, apiReachTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiReachURL, nil)
 	if err != nil {
@@ -297,7 +297,7 @@ func apiReachable(client *http.Client) bool {
 		return false
 	}
 	resp.Body.Close()
-	return true
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
 func regTransport(proxy *url.URL) *http.Transport {
@@ -428,7 +428,7 @@ func obtainAccount(ctx context.Context, o options, ips []netip.Addr, timeout tim
 
 	fmt.Fprintln(os.Stderr, errPal.dim("Checking Cloudflare API availability..."))
 	direct := &http.Client{Timeout: registerTimeout, Transport: regTransport(nil)}
-	if apiReachable(direct) {
+	if apiReachable(ctx, direct) {
 		return mintAccount(ctx, direct, existing)
 	}
 

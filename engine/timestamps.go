@@ -142,6 +142,17 @@ func (w *timestampWriter) Flush() {
 	w.buf.Reset()
 }
 
+// main installs the flush function here so every exit path - including the
+// flag validators deep in applyCommonFlags - can drain the pipe before the
+// process ends. Without it the last error line can be lost from the LuCI log.
+var flushEngineLog = func() {}
+
+// exitWithCode is the single exit path for the CLI: flush first, then leave.
+func exitWithCode(code int) {
+	flushEngineLog()
+	os.Exit(code)
+}
+
 // enableTimestamps redirects os.Stderr through the writer and returns a flush
 // function. Called once from main, before anything writes.
 func enableTimestamps() func() {

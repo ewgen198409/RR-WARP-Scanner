@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net/netip"
@@ -48,20 +49,21 @@ const (
 )
 
 type endpointResult struct {
-	ip       netip.Addr
-	endpoint string
-	exit     metaResult
-	epPing   time.Duration // host ICMP ping to the bare IP, no tunnel involved
-	tunPing  time.Duration // in-tunnel RTT to pingTarget, valid only when measured
-	loss     float32       // in-tunnel packet loss 0..1, valid only when measured
-	speed    float64       // in-tunnel download Mbit/s (-speed), 0 when not measured
-	tg       time.Duration // RTT to the slowest Telegram DC that answered
-	tgDCs    uint8         // mask of Telegram DCs that answered through the tunnel
-	tgOK     bool          // every Telegram DC answered
-	tgSeen   bool          // distinguishes blocked from not checked
-	measured bool          // tunPing/loss were sampled (-tun-ping)
-	ok       bool
-	durable  bool
+	ip            netip.Addr
+	endpoint      string
+	exit          metaResult
+	epPing        time.Duration // host ICMP ping to the bare IP, no tunnel involved
+	tunPing       time.Duration // in-tunnel RTT to pingTarget, valid only when measured
+	loss          float32       // in-tunnel packet loss 0..1, valid only when measured
+	speed         float64       // in-tunnel download Mbit/s (-speed), 0 when not measured
+	speedMeasured bool          // a speedtest was attempted, even if it measured 0
+	tg            time.Duration // RTT to the slowest Telegram DC that answered
+	tgDCs         uint8         // mask of Telegram DCs that answered through the tunnel
+	tgOK          bool          // every Telegram DC answered
+	tgSeen        bool          // distinguishes blocked from not checked
+	measured      bool          // tunPing/loss were sampled (-tun-ping)
+	ok            bool
+	durable       bool
 }
 
 func (r endpointResult) sortPing() time.Duration {
@@ -716,7 +718,14 @@ func writeToFile(path string, ph phaseResult, ping bool) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	writeFullReport(f, ph.results, ping)
-	return nil
+	// writeFullReport uses fmt.Fprintf and cannot report a failed write; a
+	// buffered writer keeps the first error until Flush, and a failed Close
+	// (e.g. a full overlay) must fail the run instead of a silent report.
+	w := bufio.NewWriter(f)
+	writeFullReport(w, ph.results, ping)
+	if err := w.Flush(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }

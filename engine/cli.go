@@ -146,29 +146,37 @@ func main() {
 	stripLoaderArg()
 	enableVirtualTerminal()
 	errPal = palette{enabled: colorEnabled(os.Stderr)}
+	// Engine log lines must carry the same timestamps as the ucode log that
+	// merges them; install this before anything else writes to stderr.
+	flushEngineLog = enableTimestamps()
 
 	if len(os.Args) < 2 {
 		rootUsage(os.Stderr)
-		os.Exit(2)
+		exitWithCode(2)
 	}
 	switch os.Args[1] {
 	case "-h", "-help", "--help", "help":
 		rootUsage(os.Stdout)
-		os.Exit(0)
+		exitWithCode(0)
 	}
 	cmd := lookupCommand(os.Args[1])
 	if cmd == nil {
 		fmt.Fprintln(os.Stderr, errPal.fail(fmt.Sprintf("unknown command %q", os.Args[1])))
 		fmt.Fprintln(os.Stderr)
 		rootUsage(os.Stderr)
-		os.Exit(2)
+		exitWithCode(2)
 	}
 
 	var opts options
-	fs := flag.NewFlagSet(cmd.name, flag.ExitOnError)
+	// ContinueOnError keeps flag errors on the timestamped exit path too;
+	// ExitOnError would call exitWithCode(2) without draining the log pipe.
+	fs := flag.NewFlagSet(cmd.name, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { commandUsage(fs.Output(), *cmd, fs) }
 	cmd.setup(fs, &opts)
-	fs.Parse(os.Args[2:])
+	if err := fs.Parse(os.Args[2:]); err != nil {
+		exitWithCode(2)
+	}
 	applyCommonFlags(fs, &opts)
 
 	showEmoji = opts.emoji
@@ -183,8 +191,11 @@ func main() {
 
 	if err := cmd.run(ctx, opts); err != nil {
 		fmt.Fprintln(os.Stderr, errPal.fail(err.Error()))
-		os.Exit(1)
+		exitWithCode(1)
 	}
+	// A successful command returns normally: drain the log pipe here too, or
+	// its last lines would be lost on exit.
+	flushEngineLog()
 }
 
 func lookupCommand(name string) *command {

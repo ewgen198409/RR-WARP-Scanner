@@ -240,7 +240,7 @@ func runScanCmd(ctx context.Context, opts options) error {
 			return nil
 		}
 		// runScan already reported the failure through the emit seam.
-		os.Exit(1)
+		exitWithCode(1)
 	}
 
 	if filtered(opts) {
@@ -356,7 +356,10 @@ func measureSpeed(ctx context.Context, ph phaseResult, timeout time.Duration, sp
 		emit(probedMsg{})
 	}
 	for i, r := range ph.results {
-		ph.results[i].speed = speeds[r.endpoint]
+		if mbps, ok := speeds[r.endpoint]; ok {
+			ph.results[i].speed = mbps
+			ph.results[i].speedMeasured = true
+		}
 	}
 
 	emit(barEndMsg{label: label, summary: fastestNote(speeds)})

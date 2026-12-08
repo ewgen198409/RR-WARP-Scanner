@@ -42,8 +42,16 @@ func fetchMeta(ctx context.Context, client *http.Client, url string) (string, bo
 		return "", false
 	}
 	defer resp.Body.Close()
+	// A captive portal or a blocked request answers 403 with an HTML page.
+	// Counting that as a working tunnel made every endpoint look alive.
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
+		return "", false
+	}
+	if _, ok := parseMetaOK(string(body)); !ok {
 		return "", false
 	}
 	return string(body), true

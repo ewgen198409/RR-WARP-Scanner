@@ -29,8 +29,6 @@ var callRegisterLog   = rrwsRpc.callRegisterLog;
 var callApplyBest     = rrwsRpc.callApplyBest;
 var callFindJunk      = rrwsRpc.callFindJunk;
 var callFindSNI       = rrwsRpc.callFindSNI;
-var callStartSocks    = rrwsRpc.callStartSocks;
-var callStopSocks     = rrwsRpc.callStopSocks;
 var callStopTool      = rrwsRpc.callStopTool;
 var callToolStatus    = rrwsRpc.callToolStatus;
 var callToolResult    = rrwsRpc.callToolResult;
@@ -74,18 +72,11 @@ return view.extend({
 
 		var wrap = E('div', { 'class': 'cbi-map' });
 
-		// --- header (same shape as the previous package) -------------------
-		// Title + version line, then the WARP account status row. The status
-		// lives here rather than inside the account block so it is visible
-		// before the (taller) account section.
+		// --- header -------------------------------------------------------
+		// Title and version only; the account status badge lives in the
+		// account panel itself, where "Аккаунт WARP" is named once.
 		var headerEl = E('div', { style: 'margin-bottom:14px' });
 		var appVerEl = E('code', { style: 'font-size:12px' }, versionText);
-		var accStatusLabel = E('span', {
-			'class': 'label',
-			style: acct.registered
-				? 'background:#16a34a;color:#fff;padding:2px 8px;border-radius:3px;font-weight:600'
-				: 'background:#b91c1c;color:#fff;padding:2px 8px;border-radius:3px;font-weight:600'
-		}, acct.registered ? 'ЗАРЕГИСТРИРОВАН' : 'НЕ ЗАРЕГИСТРИРОВАН');
 
 		headerEl.appendChild(E('h2', {}, 'WARP-Scout_OpenWRT'));
 		var descr = E('div', { 'class': 'cbi-map-descr' },
@@ -93,14 +84,6 @@ return view.extend({
 		descr.appendChild(appVerEl);
 		headerEl.appendChild(descr);
 
-		var statusRow = E('table', { 'class': 'table', style: 'margin-bottom:10px' });
-		var statusTr = E('tr', { 'class': 'tr' });
-		statusTr.appendChild(E('td', { 'class': 'td left', style: 'width:160px' }, 'Аккаунт WARP'));
-		var statusTd = E('td', { 'class': 'td right' });
-		statusTd.appendChild(accStatusLabel);
-		statusTr.appendChild(statusTd);
-		statusRow.appendChild(statusTr);
-		headerEl.appendChild(statusRow);
 		wrap.appendChild(headerEl);
 
 		// --- account ------------------------------------------------------
@@ -126,7 +109,22 @@ return view.extend({
 		// hidden on supported hardware, leaving this full width). min-width:0
 		// stops long keys from forcing the row wider than the viewport.
 		var sec = E('div', { 'class': 'cbi-section rrws-panel', style: 'flex:1 1 auto;min-width:0' });
-		sec.appendChild(E('h3', {}, 'Аккаунт WARP'));
+		// The panel's CSS draws its underline on a direct-child h3; this head
+		// keeps the same border on the row itself so the line stays and the
+		// status badge can sit at the right edge, level with the title.
+		var titleRow = E('div', {
+			style: 'display:flex;align-items:center;justify-content:space-between;gap:10px;' +
+				'margin:0 0 6px;padding-bottom:6px;' +
+				'border-bottom:1px solid var(--border-color-low, #e4e4e4)'
+		});
+		titleRow.appendChild(E('h3', { style: 'margin:0' }, 'Аккаунт WARP'));
+		titleRow.appendChild(E('span', {
+			'class': 'label',
+			style: acct.registered
+				? 'background:#16a34a;color:#fff;padding:2px 8px;border-radius:3px;font-weight:600'
+				: 'background:#b91c1c;color:#fff;padding:2px 8px;border-radius:3px;font-weight:600'
+		}, acct.registered ? 'ЗАРЕГИСТРИРОВАН' : 'НЕ ЗАРЕГИСТРИРОВАН'));
+		sec.appendChild(titleRow);
 
 		if (acct.registered) {
 			// Each cell is appended explicitly: E('tr', {}, td1, td2) silently
@@ -317,7 +315,7 @@ return view.extend({
 		};
 		// A numeric field with REAL validation. min/max alone are only a browser
 		var invalidFields = [];
-		var num = function(name, val, min, max, w, hint) {
+		var num = function(name, val, min, max, w, hint, allowZero) {
 			var row = E('div', { style: 'display:inline-block;vertical-align:top' });
 			var inp = E('input', {
 				type: 'number', name: name, value: val == null ? '' : val,
@@ -342,7 +340,7 @@ return view.extend({
 					msg = 'Только целое число.';
 				} else {
 					var n = parseInt(raw, 10);
-					if (n < min) msg = 'Минимум ' + min + '.';
+					if (n < min && !(allowZero && n === 0)) msg = 'Минимум ' + min + '.';
 					else if (n > max) msg = 'Максимум ' + max + '.';
 				}
 				if (msg) {
@@ -412,6 +410,7 @@ return view.extend({
 			self.scanPreset = id;
 			if (id === 'custom') {
 				paintPreset();
+				syncTpUi();
 				self.persist();
 				return;
 			}
@@ -422,6 +421,9 @@ return view.extend({
 			setVal('tun_ping', id !== 'standard');
 			setVal('tun_ping_count', 10);
 			paintPreset();
+			// The probe checkbox just changed: bring the fields it owns in line.
+			// syncTpUi also keeps Durable's fixed count disabled.
+			syncTpUi();
 			self.persist();
 		};
 		PRESETS.forEach(function(p) {
@@ -447,18 +449,24 @@ return view.extend({
 			protoSel.appendChild(opt);
 		});
 		sec.appendChild(f('Протокол', protoSel));
-		var masqueSel = E('select', { name: 'masque_proto' });
-		[['masque', 'MASQUE H3'], ['masque-h2', 'MASQUE H2']].forEach(function(o) {
-			var opt = E('option', { value: o[0] }, o[1]);
-			opt.selected = (s.masque_proto || 'masque') === o[0];
-			masqueSel.appendChild(opt);
-		});
-		// These fields belong to find-sni and to usque exports, not to the
-		// protocol of the current scan. Disabling them for an AWG scan made the
-		// "Найти MASQUE SNI" button unusable without switching protocols first.
-		sec.appendChild(f('Транспорт MASQUE (поиск SNI)', masqueSel));
-		sec.appendChild(f('MASQUE SNI', E('input', { type: 'text', name: 'masque_sni', value: s.masque_sni || '' })));
-		sec.appendChild(f('Попытки MASQUE', num('masque_attempts', s.masque_attempts || 3, 1, 20, 70)));
+		// find-sni discovers the MASQUE transport and saves it on the router.
+		// Carry it in a hidden field so a later generic save does not reset a
+		// discovered H2 SNI back to plain MASQUE H3.
+		self.masqueProto = s.masque_proto === 'masque-h2' ? 'masque-h2' : 'masque';
+		sec.appendChild(E('input', { type: 'hidden', name: 'masque_proto', value: self.masqueProto }));
+		// MASQUE SNI and its retry count are only meaningful for a MASQUE run.
+		// Keep them in the DOM (find-sni writes its result here), just hidden
+		// for WG/AWG so the form does not suggest unrelated settings.
+		var masqueFields = E('div');
+		masqueFields.appendChild(f('MASQUE SNI', E('input', {
+			type: 'text', name: 'masque_sni', value: s.masque_sni || '', style: 'width:220px' })));
+		masqueFields.appendChild(f('Попытки MASQUE', num('masque_attempts', s.masque_attempts || 3, 1, 20, 70)));
+		var syncMasqueFields = function() {
+			masqueFields.style.display = (protoSel.value || '').indexOf('masque') === 0 ? '' : 'none';
+		};
+		protoSel.addEventListener('change', syncMasqueFields);
+		syncMasqueFields();
+		sec.appendChild(masqueFields);
 		sec.appendChild(f('Целевой адрес / CIDR (опционально)',
 			E('input', { type: 'text', name: 'custom_target', value: s.custom_target || '', placeholder: 'IP или CIDR, через запятую' })));
 
@@ -492,7 +500,9 @@ return view.extend({
 		var syncTpUi = function() {
 			var on = tpChk.checked;
 			var inp = tpCountRow.querySelector('input');
-			if (inp) inp.disabled = !on;
+			// Durable fixes the burst at 10 echoes, so its count stays disabled
+			// even when the probe itself is on (paintPreset sets the same state).
+			if (inp) inp.disabled = !on || preset === 'durable';
 			tpCountRow.style.opacity = on ? '1' : '.5';
 			var target = pingTargetRow.querySelector('input');
 			if (target) target.disabled = !on;
@@ -573,8 +583,41 @@ return view.extend({
 			E('input', { type: 'text', name: 'i1_sni', style: 'width:280px;max-width:100%', value: s.i1_sni || '' })));
 		advBody.appendChild(f('Свой I1',
 			E('input', { type: 'text', name: 'i1', style: 'width:380px;max-width:100%', value: s.i1 || '', placeholder: '(по умолчанию — встроенный)' })));
-		// Android uses the engine's safe AWG 3.1 defaults and does not expose
-		// the range flags, so there is nothing to configure here.
+		var awg31Fields = [
+			['padding', 'ContentPaddingAddition', '--padding'],
+			['rekey_after', 'RekeyAfterTime', '--rekey-after'],
+			['rekey_timeout', 'RekeyTimeout', '--rekey-timeout'],
+			['reject_after', 'RejectAfterTime', '--reject-after'],
+			['keepalive_timeout', 'KeepaliveTimeout', '--keepalive-timeout'],
+			['max_handshakes', 'MaxHandshakeAttempts', '--max-handshakes']
+		];
+		var awg31Box = E('div', {});
+		awg31Box.appendChild(E('h4', {}, 'Параметры AmneziaWG 3.1'));
+		awg31Fields.forEach(function(p) {
+			// Padding always has an effective value (the engine default), so
+			// show it instead of an empty field that contradicts the export.
+			var value = s['awg31_' + p[0]] || (p[0] === 'padding' ? '16-128' : '');
+			awg31Box.appendChild(f(p[1], E('input', {
+				type: 'text', name: 'awg31_' + p[0],
+				value: value,
+				placeholder: 'по умолчанию движка'
+			})));
+		});
+		var disableCookiesChk = E('input', { type: 'checkbox', name: 'awg31_disable_cookies' });
+		disableCookiesChk.checked = !!s.awg31_disable_cookies;
+		awg31Box.appendChild(f('', chkLabel(disableCookiesChk, ' Отключить cookie-ответы')));
+		var randomTrailersChk = E('input', { type: 'checkbox', name: 'awg31_random_trailers' });
+		randomTrailersChk.checked = s.awg31_random_trailers == null ? true : !!s.awg31_random_trailers;
+		awg31Box.appendChild(f('', chkLabel(randomTrailersChk, ' Случайные trailers')));
+		var updateAwg31 = function() {
+			var on = protoSel.value === 'awg31';
+			awg31Box.style.display = on ? '' : 'none';
+			randomTrailersChk.disabled = !on;
+			disableCookiesChk.disabled = !on;
+		};
+		protoSel.addEventListener('change', updateAwg31);
+		updateAwg31();
+		advBody.appendChild(awg31Box);
 		var syncAWGFields = function() {
 			var on = protoSel.value === 'awg' || protoSel.value === 'awg31';
 			junkRow.style.opacity = on ? '1' : '.5';
@@ -616,7 +659,8 @@ return view.extend({
 			'Замер download внутри туннеля, по одному эндпоинту за раз. Включается сам, когда ниже ' +
 			'выбран «Лучший по скорости»; при выборе «Пинг» не проводится.'));
 
-		spSection.appendChild(f('MTU', num('mtu', s.mtu || 0, 576, 9000, 80, '0 — значение по умолчанию')));
+		spSection.appendChild(f('MTU', num('mtu', s.mtu == null ? 1280 : s.mtu, 576, 1500, 80,
+			'1280 — рекомендуемое; 0 — не указывать MTU в конфиге', true)));
 		spSection.appendChild(f('DNS (через запятую)', E('input', {
 			type: 'text', name: 'dns', value: s.dns || '', placeholder: 'по умолчанию Cloudflare'
 		})));
@@ -652,6 +696,9 @@ return view.extend({
 				}, function() {
 					startBtn.disabled = false;
 					stopBtn.disabled = true;
+					// No poll starts on a rejected launch, but the account buttons
+					// were already locked above - unlock them here as well.
+					self.setAccountActionsEnabled(true);
 				});
 			});
 		});
@@ -668,8 +715,8 @@ return view.extend({
 
 		// These are the Android app's Tools functions and stay available all
 		// the time: neither command depends on the protocol chosen for the
-		// ordinary scan (find-junk is always AWG, find-sni uses its own MASQUE
-		// transport setting), so disabling them by scan protocol was wrong.
+		// ordinary scan (find-junk is always AWG, find-sni takes its MASQUE
+		// transport from "Протокол" above), so disabling them was wrong.
 		var toolsBox = E('div', { 'class': 'cbi-section rrws-panel', style: 'margin:14px 0' });
 		toolsBox.appendChild(E('h3', {}, 'Инструменты подбора обфускации'));
 		toolsBox.appendChild(E('p', { 'class': 'text-muted', style: 'font-size:13px;margin:4px 0 10px' },
@@ -765,6 +812,7 @@ return view.extend({
 		}, true);
 
 		paintPreset();
+		syncTpUi();
 		return sec;
 	},
 
@@ -839,8 +887,11 @@ return view.extend({
 							var sniInput = root && root.querySelector('[name="masque_sni"]');
 							var protoInput = root && root.querySelector('[name="masque_proto"]');
 							if (sniInput) sniInput.value = data.sni.sni || '';
-							if (protoInput) protoInput.value = data.sni.protocol || 'masque';
-							callSaveSettings({ masque_sni: data.sni.sni || '', masque_proto: data.sni.protocol || 'masque' });
+							// Remember the discovered transport for subsequent saves,
+							// including ones made while scanning with another protocol.
+							self.masqueProto = data.sni.protocol === 'masque-h2' ? 'masque-h2' : 'masque';
+							if (protoInput) protoInput.value = self.masqueProto;
+							callSaveSettings({ masque_sni: data.sni.sni || '', masque_proto: self.masqueProto });
 							ui.addNotification(null, E('p', {}, 'MASQUE SNI: ' + data.sni.sni + ' (' +
 								data.sni.protocol + '). Параметр сохранён.'), 'info');
 						})();
@@ -880,16 +931,27 @@ return view.extend({
 			jmin: parseInt(g('jmin'), 10) || 0,
 			jmax: parseInt(g('jmax'), 10) || 0,
 			proto: g('proto') || 'awg',
-			masque_proto: (g('proto') || '').indexOf('masque') === 0 ? g('proto') : (g('masque_proto') || 'masque'),
+			// Only the main protocol selector is an explicit transport change;
+			// otherwise keep the value find-sni discovered (H2 included).
+			masque_proto: (g('proto') || '').indexOf('masque') === 0
+				? g('proto') : (g('masque_proto') || self.masqueProto || 'masque'),
 			masque_sni: g('masque_sni') || '',
 			masque_attempts: parseInt(g('masque_attempts'), 10) || 3,
 			custom_target: g('custom_target') || '',
 			auto_i1: c('auto_i1'),
+			awg31_disable_cookies: c('awg31_disable_cookies'),
+			awg31_random_trailers: c('awg31_random_trailers'),
 			mtu: parseInt(g('mtu'), 10) || 0,
 			dns: g('dns') || '',
 			best_by: g('best_by') || 'ping',
 			sweep_ports: g('sweep_ports') || '',
 			ping_target: g('ping_target') || '',
+			awg31_padding: g('awg31_padding') || '',
+			awg31_rekey_after: g('awg31_rekey_after') || '',
+			awg31_rekey_timeout: g('awg31_rekey_timeout') || '',
+			awg31_reject_after: g('awg31_reject_after') || '',
+			awg31_keepalive_timeout: g('awg31_keepalive_timeout') || '',
+			awg31_max_handshakes: g('awg31_max_handshakes') || '',
 			gen_i1: g('gen_i1') || '',
 			i1: g('i1') || '',
 			i1_sni: g('i1_sni') || '',
@@ -956,6 +1018,13 @@ return view.extend({
 
 	pollScan: function() {
 		var self = this;
+		// Start, stop and resume all call this. The queue keeps the old task
+		// alive after a second Poll.add, so cancel it first: otherwise two
+		// ticks race and only the newer one can ever be removed.
+		if (self.scanPollFn) {
+			L.Poll.remove(self.scanPollFn);
+			self.scanPollFn = null;
+		}
 		// A scan that has just been launched has not written its pidfile yet, so
 		var sawRunning = false;
 		var startedAt = Date.now();
@@ -974,6 +1043,7 @@ return view.extend({
 				if (st.running || (!sawRunning && !graceOver)) return;
 
 				L.Poll.remove(tick);
+				if (self.scanPollFn === tick) self.scanPollFn = null;
 				if (self.startBtn) self.startBtn.disabled = false;
 				if (self.stopBtn) self.stopBtn.disabled = true;
 				self.refreshConf().then(function() {

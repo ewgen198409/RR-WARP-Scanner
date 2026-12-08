@@ -22,9 +22,11 @@ const RESULT_SAVED = '/etc/rrws-last-result.json'; // survives reboot
 const RUNDIR = '/tmp/rrws-state';
 const PROGRESS = RUNDIR + '/progress';
 const PIDFILE = RUNDIR + '/pid';
+// Registration owns its own pidfile: sharing PIDFILE with a scan made one
+// operation's stop/status code kill or report the other one.
+const REG_PIDFILE = RUNDIR + '/register.pid';
 const LOG = RUNDIR + '/scan.log';
 const RPC_LOG = '/tmp/rrws.rpc.log';
-const SCAN_ID = RUNDIR + '/scanid';
 const TOOL_PID = RUNDIR + '/tool.pid';
 const TOOL_KIND = RUNDIR + '/tool-kind';
 const TOOL_RESULT = RUNDIR + '/tool-result.json';
@@ -68,30 +70,9 @@ function json_escape(s) {
 	return s;
 }
 
-// Passing the surviving subnets as --target is how exclusions reach the engine;
-function targets_from_excludes(exclude) {
-	if (type(exclude) != 'array' || !length(exclude)) return null;
-	let out = '';
-	let kept = 0;
-	for (let i = 0; i < length(SUBNETS); i++) {
-		let sub = SUBNETS[i];
-		let drop = false;
-		for (let j = 0; j < length(exclude); j++) {
-			let ex = '' + exclude[j];
-			if (length(ex) && ex == sub) { drop = true; break; }
-		}
-		if (drop) continue;
-		out += (kept ? ',' : '') + sub;
-		kept++;
-	}
-	if (!kept) return null;
-	return out;
-}
-
 // Guard rails, mirrored in the UI. The engine is far cheaper than the old
 // kernel-module scanner (no interface rebuild per endpoint), but a full pool run
 // on two Cortex-A53 cores is still minutes, so the UI caps these too.
-const HOSTS_MAX = 4318;
 // Measured on the router (2026-09-29, full pool / 126 endpoints, 2-core
 const JOBS_MAX = 64;
 const TIMEOUT_MAX = 30;
@@ -102,7 +83,6 @@ const DEFAULTS = {
 	preset: 'standard',
 	// Android defaults: 2 s, 10 workers, 5 addresses per subnet, AWG 3.1 and
 	// Telegram checks off until the user asks for them.
-	hosts: 500,
 	timeout: 2,
 	jobs: 10,
 	sample: 5,
@@ -116,12 +96,11 @@ const DEFAULTS = {
 	auto_i1: 1, masque_sni: '', masque_attempts: 3,
 	masque_proto: 'masque',
 	awg31_disable_cookies: 0, awg31_random_trailers: 1,
-	mtu: 0, dns: '', best_by: 'ping', sweep_ports: '',
+	// The engine's tunnel MTU is 1280 (1220 when nested), and config exports
+	// already fall back to 1280; 0 remains a deliberate "leave MTU out" value.
+	mtu: 1280, dns: '', best_by: 'ping', sweep_ports: '',
 	ping_target: '', custom_target: '',
 	tg: 0,
-	// Off by default: -tg already puts Telegram-capable endpoints first, and
-	// hiding the rest is a deliberate narrowing, not a sensible default.
-	tg_only: 0,
 	// Standard starts without the in-tunnel echo burst, as in Android.
 	tun_ping: 0,
 	// Durability burst length, in echoes. The engine's own default is 10; raising
@@ -129,9 +108,7 @@ const DEFAULTS = {
 	// at the cost of two seconds per ten echoes, per endpoint.
 	tun_ping_count: 10,
 	// Android shows torn and failed rows; no default narrowing or exclusion.
-	stable_only: 0,
 	port: 0,
-	exclude: [],
 	exclude_nodes: [],
 	include_nodes: [],
 	include_countries: [],
@@ -143,7 +120,6 @@ const DEFAULTS = {
 	full: 0,
 	ipv6: 0,
 	speed: 0,
-	speed_top: 5,
 };
 
 // ---------------------------------------------------------------- helpers --
@@ -242,11 +218,12 @@ function stamp() {
 	return __ts_cache;
 }
 
-function rpclog(method, detail) {
+function rpclog(method, detail, extra) {
 	try {
 		let prev = read_file(RPC_LOG) ?? '';
 		if (length(prev) > 32768) prev = substr(prev, length(prev) - 16384);
-		writefile(RPC_LOG, prev + stamp() + '  ' + method + '  ' + (detail ?? '') + '\n');
+		const text = (detail ?? '') + (extra != null ? '  ' + extra : '');
+		writefile(RPC_LOG, prev + stamp() + '  ' + method + '  ' + text + '\n');
 	} catch (e) {}
 }
 
@@ -254,6 +231,25 @@ function read_json_file(p) {
 	const raw = read_file(p);
 	if (!raw || !length(trim(raw))) return null;
 	try { return json(raw); } catch (e) { return null; }
+}
+
+// The fresh result can be truncated when a scan is stopped mid-write. A
+// non-empty but unparsable RESULT is not a valid "zero endpoints" answer: hide
+// it and show the last complete result instead.
+function live_result() {
+	let d = null, st = null;
+	if (file_exists(RESULT)) {
+		d = read_json_file(RESULT);
+		if (d) {
+			try { st = stat(RESULT); } catch (e) {}
+			return { d: d, src: RESULT, st: st, saved: false };
+		}
+	}
+	d = read_json_file(RESULT_SAVED);
+	if (d) {
+		try { st = stat(RESULT_SAVED); } catch (e) {}
+	}
+	return { d: d, src: RESULT_SAVED, st: st, saved: true };
 }
 
 // ---------------------------------------------------------------- account ---
@@ -264,7 +260,7 @@ function register_running() {
 	// Deliberately not pgrep via popen: a popen whose child exits non-zero made
 	// the whole ubus method answer "Unknown error" instead of its result. The
 	// pidfile is enough, and /proc is cheaper.
-	const pid = trim(read_file(PIDFILE) ?? '');
+	const pid = trim(read_file(REG_PIDFILE) ?? '');
 	if (!length(pid)) return false;
 	// A stale marker must not report a live registration after a crash.
 	return file_exists('/proc/' + pid);
@@ -354,14 +350,14 @@ function known_nodes() {
 function get_settings() {
 	let s = read_json_file(SETTINGS) ?? {};
 	let out = {};
-	const keys = ['preset', 'hosts', 'timeout', 'jobs', 'sample', 'proto', 'tg', 'tg_only',
+	const keys = ['preset', 'timeout', 'jobs', 'sample', 'proto', 'tg',
 		'tun_ping', 'tun_ping_count',
-		'stable_only', 'port', 'jc', 'jmin', 'jmax', 'gen_i1', 'i1', 'i1_sni',
-		'full', 'ipv6', 'speed', 'speed_top', 'awg31_padding', 'awg31_rekey_after',
+		'port', 'jc', 'jmin', 'jmax', 'gen_i1', 'i1', 'i1_sni',
+		'full', 'ipv6', 'speed', 'awg31_padding', 'awg31_rekey_after',
 		'awg31_rekey_timeout', 'awg31_reject_after', 'awg31_keepalive_timeout',
 	'awg31_max_handshakes', 'auto_i1', 'masque_sni', 'masque_attempts',
 	'mtu', 'dns', 'best_by', 'sweep_ports', 'ping_target', 'custom_target',
-	'exclude', 'exclude_nodes', 'include_nodes',
+	'exclude_nodes', 'include_nodes',
 		'include_countries', 'exclude_countries', 'masque_proto', 'awg31_disable_cookies',
 		'awg31_random_trailers'];
 	for (let i = 0; i < length(keys); i++) {
@@ -381,15 +377,10 @@ function result_conf() {
 	const files = [RESULT, RESULT_SAVED];
 	for (let i = 0; i < length(files); i++) {
 		const d = read_json_file(files[i]);
-		if (d && type(d.conf) == 'object' && d.conf != null) {
-			const c = d.conf;
-			const keys = ['disable_cookies', 'random_trailers'];
-			for (let j = 0; j < length(keys); j++) {
-				const k = keys[j];
-				if (c[k] == null) c[k] = 0;
-			}
-			return c;
-		}
+		if (d && type(d.conf) == 'object' && d.conf != null)
+			// Leave absent booleans absent: conf_base must be able to tell
+			// "the scan did not record this" from "the scan recorded false".
+			return d.conf;
 	}
 	return {};
 }
@@ -414,14 +405,25 @@ function conf_base() {
 		if (fromForm != null) return '' + fromForm;
 		return dflt;
 	};
+	// Junk parameters belong to an AmneziaWG tunnel only. A non-AWG result
+	// records zeroes, and the engine rejects jc=0, so ignore 0/'' here as well
+	// as on the way into the engine (render_config / tool_socks).
+	const pick_junk = function(key, dflt) {
+		if (!is_awg) return '';
+		const fromResult = to_int(rc[key], 0);
+		if (fromResult > 0) return '' + fromResult;
+		const fromForm = to_int(s[key], 0);
+		if (fromForm > 0) return '' + fromForm;
+		return dflt;
+	};
 	return {
 		registered: a.registered,
 		address: (rc.address ? rc.address : (a.address ? a.address + '/32' : (uci_get('network.warp.addresses') || '172.16.0.2/32'))),
 		private_key: a.private_key || uci_get('network.warp.private_key'),
 		peer_public_key: a.peer_public_key || uci_get('network.warp_peer.public_key') || 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=',
-		jc: is_awg ? pick(rc.jc, s.jc, uci_get('network.warp.awg_jc') || '6') : '',
-		jmin: is_awg ? pick(rc.jmin, s.jmin, uci_get('network.warp.awg_jmin') || '10') : '',
-		jmax: is_awg ? pick(rc.jmax, s.jmax, uci_get('network.warp.awg_jmax') || '50') : '',
+		jc: pick_junk('jc', uci_get('network.warp.awg_jc') || '6'),
+		jmin: pick_junk('jmin', uci_get('network.warp.awg_jmin') || '10'),
+		jmax: pick_junk('jmax', uci_get('network.warp.awg_jmax') || '50'),
 		// rc.i1 == '' is meaningful: I1 was explicitly disabled.
 		i1: is_awg ? (rc.i1 != null ? rc.i1 : (s.i1 || uci_get('network.warp.awg_i1') || I1_DEFAULT)) : '',
 		proto: proto,
@@ -435,12 +437,21 @@ function conf_base() {
 		awg31_reject_after: is_awg31 ? pick(rc.awg31_reject_after, s.awg31_reject_after, '') : '',
 		awg31_keepalive_timeout: is_awg31 ? pick(rc.awg31_keepalive_timeout, s.awg31_keepalive_timeout, '') : '',
 		awg31_max_handshakes: is_awg31 ? pick(rc.awg31_max_handshakes, s.awg31_max_handshakes, '') : '',
-		disable_cookies: (is_awg31 && rc.disable_cookies) ? 1 : 0,
-		// RandomTrailers is on by default for 3.1 in the engine; a result that
-		// predates the conf block still has to export it.
-		random_trailers: is_awg31 ? ((rc.random_trailers != null) ? (rc.random_trailers ? 1 : 0) : 1) : 0,
+		// The scan result wins when it recorded a value; otherwise fall back to
+		// the saved form, just like the six numeric AWG 3.1 fields above.
+		disable_cookies: is_awg31 ? ((rc.disable_cookies != null)
+			? (rc.disable_cookies ? 1 : 0) : (s.awg31_disable_cookies ? 1 : 0)) : 0,
+		// RandomTrailers is on by default for 3.1 in the engine.
+		random_trailers: is_awg31 ? ((rc.random_trailers != null)
+			? (rc.random_trailers ? 1 : 0)
+			: (s.awg31_random_trailers == null ? 1 : (s.awg31_random_trailers ? 1 : 0))) : 0,
 		dns: rc.dns ? rc.dns : '1.1.1.1, 1.0.0.1',
-		mtu: rc.mtu ? ('' + rc.mtu) : (uci_get('network.warp.mtu') || '1280'),
+		// New results always carry mtu: 0 means "leave MTU out" (the engine's
+		// default), not "use 1280". Only a result written before that field
+		// existed falls back to UCI / the historical 1280.
+		mtu: (rc.mtu != null)
+			? (to_int(rc.mtu, 0) > 0 ? '' + rc.mtu : '')
+			: (uci_get('network.warp.mtu') || '1280'),
 		keepalive: rc.keepalive ? ('' + rc.keepalive) : (uci_get('network.warp_peer.persistent_keepalive') || '25'),
 		allowed_ips: rc.allowed_ips ? rc.allowed_ips : (uci_get('network.warp_peer.allowed_ips') || '0.0.0.0/0'),
 	};
@@ -456,19 +467,8 @@ function json_array_of_strings(list) {
 	return '[' + join_list(parts, ',') + ']';
 }
 
-function json_array_of_ints(list) {
-	if (type(list) != 'array') return '[]';
-	let parts = [];
-	for (let i = 0; i < length(list); i++) {
-		const v = int(list[i]);
-		if (v != null && v == v) push(parts, '' + v);
-	}
-	return '[' + join_list(parts, ',') + ']';
-}
-
 function save_opts(req) {
 	const a = req.args ?? {};
-	const before = read_json_file(SETTINGS) ?? {};
 	const merged = {};
 	// Start from what is stored so a partial update never wipes a field.
 	const current = get_settings();
@@ -479,25 +479,27 @@ function save_opts(req) {
 		const p = trim_or(a.preset, '');
 		merged.preset = (p == 'standard' || p == 'durable' || p == 'full' || p == 'custom') ? p : 'standard';
 	}
-	if (a.hosts != null) merged.hosts = clamp(to_int(a.hosts, DEFAULTS.hosts), 1, HOSTS_MAX);
-	if (a.timeout != null) merged.timeout = clamp(to_int(a.timeout, DEFAULTS.timeout), 1, TIMEOUT_MAX);
+if (a.timeout != null) merged.timeout = clamp(to_int(a.timeout, DEFAULTS.timeout), 1, TIMEOUT_MAX);
 	if (a.jobs != null) merged.jobs = clamp(to_int(a.jobs, DEFAULTS.jobs), 1, JOBS_MAX);
 	if (a.sample != null) merged.sample = clamp(to_int(a.sample, 0), 0, SAMPLE_MAX);
 	if (a.port != null) merged.port = clamp(to_int(a.port, 0), 0, 65535);
-	if (a.proto != null) merged.proto = trim_or(a.proto, default_proto());
+	if (a.proto != null) {
+		const p = trim_or(a.proto, default_proto());
+		// Must match the engine's -proto names (engine/flags.go).
+		if (p != 'awg' && p != 'awg31' && p != 'wg' && p != 'masque' && p != 'masque-h2')
+			return { error: 'invalid proto: ' + p };
+		merged.proto = p;
+	}
 	if (a.tg != null) merged.tg = a.tg ? 1 : 0;
-	if (a.tg_only != null) merged.tg_only = a.tg_only ? 1 : 0;
 	if (a.tun_ping != null) merged.tun_ping = a.tun_ping ? 1 : 0;
 	// The engine enforces a floor of 5 echoes (fewer cannot show a tear-down
 	// pattern) and rejects anything below it, so clamp here rather than let the
 	// scan die on the flag.
 	if (a.tun_ping_count != null) merged.tun_ping_count = clamp(to_int(a.tun_ping_count, 10), 5, 60);
-	if (a.stable_only != null) merged.stable_only = a.stable_only ? 1 : 0;
-	if (a.full != null) merged.full = a.full ? 1 : 0;
+if (a.full != null) merged.full = a.full ? 1 : 0;
 	if (a.ipv6 != null) merged.ipv6 = a.ipv6 ? 1 : 0;
 	if (a.speed != null) merged.speed = a.speed ? 1 : 0;
-	if (a.speed_top != null) merged.speed_top = clamp(to_int(a.speed_top, 5), 1, 40);
-	if (a.jc != null) merged.jc = clamp(to_int(a.jc, 6), 1, 128);
+if (a.jc != null) merged.jc = clamp(to_int(a.jc, 6), 1, 128);
 	if (a.jmin != null) merged.jmin = clamp(to_int(a.jmin, 10), 1, 1280);
 	if (a.jmax != null) merged.jmax = clamp(to_int(a.jmax, 50), 1, 1280);
 	// The engine refuses jmin > jmax, so keep the pair consistent
@@ -508,13 +510,26 @@ function save_opts(req) {
 	if (a.i1_sni != null) merged.i1_sni = trim_or(a.i1_sni, '');
 	if (a.auto_i1 != null) merged.auto_i1 = a.auto_i1 ? 1 : 0;
 	if (a.masque_sni != null) merged.masque_sni = trim_or(a.masque_sni, '');
-	if (a.masque_proto != null) merged.masque_proto = trim_or(a.masque_proto, 'masque');
+	if (a.masque_proto != null) {
+		const mp = trim_or(a.masque_proto, 'masque');
+		if (mp != 'masque' && mp != 'masque-h2')
+			return { error: 'invalid masque_proto: ' + mp };
+		merged.masque_proto = mp;
+	}
 	if (a.masque_attempts != null) merged.masque_attempts = clamp(to_int(a.masque_attempts, 3), 1, 20);
 	if (a.awg31_disable_cookies != null) merged.awg31_disable_cookies = a.awg31_disable_cookies ? 1 : 0;
 	if (a.awg31_random_trailers != null) merged.awg31_random_trailers = a.awg31_random_trailers ? 1 : 0;
-	if (a.mtu != null) merged.mtu = clamp(to_int(a.mtu, 0), 0, 9000);
+	if (a.mtu != null) {
+		const m = to_int(a.mtu, DEFAULTS.mtu);
+		merged.mtu = (m == 0) ? 0 : clamp(m, 576, 1500);
+	}
 	if (a.dns != null) merged.dns = trim_or(a.dns, '');
-	if (a.best_by != null) merged.best_by = trim_or(a.best_by, 'ping');
+	if (a.best_by != null) {
+		const bb = trim_or(a.best_by, 'ping');
+		if (bb != 'ping' && bb != 'speed')
+			return { error: 'invalid best_by: ' + bb };
+		merged.best_by = bb;
+	}
 	if (a.sweep_ports != null) merged.sweep_ports = trim_or(a.sweep_ports, '');
 	if (a.ping_target != null) merged.ping_target = trim_or(a.ping_target, '');
 	if (a.custom_target != null) merged.custom_target = trim_or(a.custom_target, '');
@@ -524,29 +539,24 @@ function save_opts(req) {
 		let key = awg31keys[i];
 		if (a[key] != null) merged[key] = trim_or(a[key], '');
 	}
-	if (a.exclude != null) merged.exclude = a.exclude;
-	if (a.exclude_nodes != null) merged.exclude_nodes = a.exclude_nodes;
+if (a.exclude_nodes != null) merged.exclude_nodes = a.exclude_nodes;
 	if (a.include_nodes != null) merged.include_nodes = a.include_nodes;
 	if (a.include_countries != null) merged.include_countries = a.include_countries;
 	if (a.exclude_countries != null) merged.exclude_countries = a.exclude_countries;
 
 	const body =
 		'{"preset":"' + json_escape(merged.preset || 'standard') + '"' +
-		',"hosts":' + merged.hosts +
 		',"timeout":' + merged.timeout +
 		',"jobs":' + merged.jobs +
 		',"sample":' + merged.sample +
 		',"port":' + merged.port +
 		',"proto":"' + json_escape(merged.proto) + '"' +
 		',"tg":' + merged.tg +
-		',"tg_only":' + merged.tg_only +
 		',"tun_ping":' + merged.tun_ping +
 		',"tun_ping_count":' + merged.tun_ping_count +
-		',"stable_only":' + merged.stable_only +
 		',"full":' + merged.full +
 		',"ipv6":' + merged.ipv6 +
 		',"speed":' + merged.speed +
-		',"speed_top":' + merged.speed_top +
 		',"jc":' + merged.jc +
 		',"jmin":' + merged.jmin +
 		',"jmax":' + merged.jmax +
@@ -571,8 +581,7 @@ function save_opts(req) {
 		',"awg31_max_handshakes":"' + json_escape(merged.awg31_max_handshakes) + '"' +
 		',"awg31_disable_cookies":' + (merged.awg31_disable_cookies ? 1 : 0) +
 		',"awg31_random_trailers":' + (merged.awg31_random_trailers == null ? 1 : (merged.awg31_random_trailers ? 1 : 0)) +
-		',"exclude":' + json_array_of_strings(merged.exclude) +
-		',"exclude_nodes":' + json_array_of_strings(merged.exclude_nodes) +
+	',"exclude_nodes":' + json_array_of_strings(merged.exclude_nodes) +
 		',"include_nodes":' + json_array_of_strings(merged.include_nodes) +
 		',"include_countries":' + json_array_of_strings(merged.include_countries) +
 		',"exclude_countries":' + json_array_of_strings(merged.exclude_countries) +
@@ -595,6 +604,12 @@ function scan_running() {
 	// /proc/<pid> exists only while the process does; a stale pidfile after a
 	// crash or reboot must not make the page think a scan is live.
 	return file_exists('/proc/' + pid);
+}
+
+// Same pid-based check for the SOCKS proxy, whose pid lives in its own file.
+function socks_running() {
+	const pid = trim(read_file(SOCKS_PID) ?? '');
+	return length(pid) && file_exists('/proc/' + pid);
 }
 
 function build_scan_args(s) {
@@ -669,6 +684,21 @@ function build_scan_args(s) {
 	if (awg && s.jmax != null) push(args, '-jmax', '' + s.jmax);
 	// AWG 3.1 range flags are not exposed by the Android app: the engine's safe
 	// defaults (16-128 padding, random trailers) are what the app tests with.
+	// A user who changed them in the form must still scan what they saved, and
+	// render_config/socks must reproduce exactly that (same names as flags.go).
+	if (s.proto == 'awg31') {
+		const awg31_flags = {
+			awg31_padding: '--padding', awg31_rekey_after: '--rekey-after',
+			awg31_rekey_timeout: '--rekey-timeout', awg31_reject_after: '--reject-after',
+			awg31_keepalive_timeout: '--keepalive-timeout', awg31_max_handshakes: '--max-handshakes'
+		};
+		for (let k in awg31_flags)
+			if (s[k] != null && s[k] !== '') push(args, awg31_flags[k], '' + s[k]);
+		if (s.awg31_disable_cookies) push(args, '--disable-cookies');
+		// Off is explicit: the engine defaults random trailers to on.
+		if (s.awg31_random_trailers === false || s.awg31_random_trailers === 0)
+			push(args, '--random-trailers=false');
+	}
 
 	return args;
 }
@@ -679,7 +709,8 @@ function tool_running() {
 }
 
 function run_tool(req, kind) {
-	if (scan_running() || tool_running()) return { error: 'another operation is already running' };
+	if (scan_running() || tool_running() || socks_running() || register_running())
+		return { error: 'another operation is already running' };
 	ensure_rundir();
 	try { unlink(TOOL_RESULT); } catch (e) {}
 	try { unlink(TOOL_PID); } catch (e) {}
@@ -731,8 +762,7 @@ function run_tool(req, kind) {
 }
 
 function tool_socks(req) {
-	const activeSocks = trim(read_file(SOCKS_PID) ?? '');
-	if (scan_running() || tool_running() || (length(activeSocks) && file_exists('/proc/' + activeSocks)))
+	if (scan_running() || tool_running() || socks_running() || register_running())
 		return { error: 'another operation is already running' };
 	const a = req.args ?? {};
 	const proto = trim_or(a.proto, get_settings().proto);
@@ -834,10 +864,19 @@ function render_config(req) {
 	let args = ['render-config', '-a', ACCOUNT, '-e', endpoint, '-p', proto,
 		'--conf-type', engineFormat];
 	if (isMasque && a.masque_sni) push(args, '--masque-sni', a.masque_sni);
-	const junkKeys = ['jc', 'jmin', 'jmax'];
-	for (let i = 0; i < length(junkKeys); i++) {
-		const key = junkKeys[i];
-		if (a[key] != null && a[key] !== '') push(args, '--' + key, '' + a[key]);
+	// Junk is an AmneziaWG-only parameter. The form sends 0 for wg/masque, and
+	// the engine validates -jc even when no AWG tunnel is built, so sending
+	// those zeroes made every non-AWG export fail with
+	// "invalid junk params: -jc (0) must be between 1 and 128".
+	const isAWG = proto == 'awg' || proto == 'awg31';
+	if (isAWG) {
+		const junkKeys = ['jc', 'jmin', 'jmax'];
+		for (let i = 0; i < length(junkKeys); i++) {
+			const key = junkKeys[i];
+			const value = to_int(a[key], 0);
+			// 0 is "not set" from the form; the engine applies its own default.
+			if (value > 0) push(args, '--' + key, '' + value);
+		}
 	}
 	if (a.i1) push(args, '--i1', a.i1);
 	else if (proto == 'awg' || proto == 'awg31') push(args, '--i1', 'none');
@@ -874,6 +913,10 @@ function render_config(req) {
 function scan_start(req) {
 	if (scan_running())
 		return { error: 'scan already running' };
+	// The tools and the proxy run their own tunnels from the same account and
+	// settings; starting a scan on top of them mixes logs and result files.
+	if (tool_running() || socks_running() || register_running())
+		return { error: 'another operation is already running' };
 	if (!file_exists(ACCOUNT))
 		return { error: 'no WARP account - register one first' };
 
@@ -909,7 +952,6 @@ function scan_start(req) {
 	try { unlink(PIDFILE); } catch (e) {}
 	try { unlink(PROGRESS); } catch (e) {}
 	writefile(PROGRESS, 'starting\n');
-	writefile(SCAN_ID, stamp());
 	// The engine redirects with >> (append): a mid-run log clear truncates the
 	// file, and an append writer continues at the new EOF instead of punching
 	// a hole at its stale offset. The reset lives here, where no one writes.
@@ -1004,7 +1046,8 @@ function scan_status() {
 	if (phase == 'done' && !running) {
 		const cur = read_file(RESULT);
 		if (cur != null && length(cur)) {
-			let stamp = stat(RESULT);
+			let stamp = null;
+			try { stamp = stat(RESULT); } catch (e) {}
 			// Rewrite only when the fresh result is newer than the saved copy, so
 			// repeated polling does not keep touching the flash for nothing.
 			let prev = null;
@@ -1018,14 +1061,12 @@ function scan_status() {
 	if (phase == 'done') percent = 100;
 	else if (total > 0) percent = int(done * 100 / total);
 
-	const res = read_json_file(RESULT);
-	let alive = 0, tg = 0;
-	if (res && res.endpoints) {
-		for (let i = 0; i < length(res.endpoints); i++) {
-			if (!res.endpoints[i].torn) alive++;
-			if (res.endpoints[i].tg_ok) tg++;
-		}
-	}
+	const res = live_result().d;
+	// The engine already counts working endpoints. Counting rows here reports
+	// every probed address (3582 on a full run) as "found", including the
+	// thousands that never came up.
+	let alive = res && res.working != null ? to_int(res.working, 0) : 0;
+	let tg = res && res.tg_working != null ? to_int(res.tg_working, 0) : 0;
 
 	return {
 		running,
@@ -1040,27 +1081,22 @@ function scan_status() {
 }
 
 function scan_result(req) {
-	// Prefer a fresh result - but only one with content. A scan that was
-	// stopped or killed leaves a zero-byte RESULT behind, and reading that as
-	// "found nothing" hid the whole saved list behind an empty answer.
-	const freshStat = file_exists(RESULT) ? stat(RESULT) : null;
-	const hasFresh = freshStat != null && freshStat.size > 0;
-	const src = hasFresh ? RESULT : RESULT_SAVED;
-	const d = read_json_file(src);
+	// A stopped scan may leave a zero-byte or half-written RESULT. Only a
+	// parsable fresh result wins; otherwise fall back to the saved copy.
+	const live = live_result();
+	const d = live.d;
 	if (!d)
 		return { endpoints: [], updated: 0, saved: false, page: 1, pages: 1 };
-	let st = null;
-	try { st = stat(src); } catch (e) {}
+	const st = live.st;
+	const hasFresh = !live.saved;
 
 	let eps = d.endpoints ?? [];
 
 	// Android shows every tested row, including torn and failed ones. No
 	// server-side filtering here: the UI can still sort or filter by node.
-	let working = 0, tg = 0;
-	for (let i = 0; i < length(eps); i++) {
-		working++;
-		if (eps[i].tg_ok) tg++;
-	}
+	// Use the engine's counters instead of counting rows as "working".
+	let working = d.working != null ? to_int(d.working, 0) : 0;
+	let tg = d.tg_working != null ? to_int(d.tg_working, 0) : 0;
 
 	// The ubus reply has a size ceiling: a full-pool result (3582 rows with the
 	// full conf data) is 1.5MB and the call times out instead of returning.
@@ -1199,6 +1235,10 @@ function register_log() {
 function register_start(renew) {
 	if (register_running())
 		return { error: 'registration already running' };
+	// A scan shares the engine binary and the account file; two runs at once
+	// rotate the same keys and overwrite each other's status.
+	if (scan_running() || tool_running() || socks_running())
+		return { error: 'another operation is already running' };
 	ensure_rundir();
 	let extra = renew ? ' --fresh' : '';
 	// The ladder script owns the attempt order (standard, then zeroblock); its
@@ -1206,21 +1246,27 @@ function register_start(renew) {
 	// >> for the same reason as the scan log: scan_log_clear must not leave a
 	// sparse file behind a live registration.
 	const cmd = LADDER + extra + ' >> ' + REG_LOG + ' 2>&1';
-	// Same $! pid capture as scan_start: register_running() reads this pidfile to
-	// tell a live registration from a stale marker.
-	try { unlink(PIDFILE); } catch (e) {}
+	// Registration has its own pidfile: overwriting the scan's PIDFILE made
+	// scanStop kill the registration while the real scan kept running.
+	try { unlink(REG_PIDFILE); } catch (e) {}
 	writefile(REG_LOG, '');
-	command('setsid sh -c ' + shellquote('echo $$ > ' + PIDFILE + '; exec ' + cmd) +
-		' < /dev/null > /dev/null 2>&1 &');
+	// Set the marker before launching: a poll in the window between setsid and
+	// the pidfile otherwise reports "not registering" for a live run.
 	writefile(REG_MARK, '1');
-	// Bounded wait for the pidfile (as in scan_start): the first page poll must
-	// not read registering=false while setsid is still spawning.
+	command('setsid sh -c ' + shellquote('echo $$ > ' + REG_PIDFILE + '; exec ' + cmd) +
+		' < /dev/null > /dev/null 2>&1 &');
 	let waited = 0;
-	while (waited < 40 && !file_exists(PIDFILE)) {
+	while (waited < 40 && !file_exists(REG_PIDFILE)) {
 		command('sleep 0.05');
 		waited++;
 	}
-	rpclog('register', renew ? 'renew' : 'new');
+	const pid = trim(read_file(REG_PIDFILE) ?? '');
+	if (!length(pid) || !file_exists('/proc/' + pid)) {
+		try { unlink(REG_MARK); } catch (e) {}
+		rpclog('register', 'FAILED TO START: ' + trim(read_file(REG_LOG) ?? ''));
+		return { error: 'registration did not start - see register log' };
+	}
+	rpclog('register', (renew ? 'renew' : 'new') + ' pid=' + pid);
 	return { started: true };
 }
 
@@ -1235,6 +1281,10 @@ function delete_account() {
 function apply_best(req) {
 	const iface = trim_or(req.args?.iface, 'warp');
 	const endpoint = trim_or(req.args?.endpoint, '');
+	// iface is interpolated into a shell command below: a direct ubus caller
+	// could otherwise append arbitrary commands to the uci set.
+	if (!match(iface, /^[A-Za-z0-9_]+$/))
+		return { error: 'bad interface name: ' + iface };
 	if (!length(endpoint))
 		return { error: 'no endpoint given' };
 	const m = match(endpoint, /^(\d+\.\d+\.\d+\.\d+):(\d+)$/);
@@ -1276,7 +1326,12 @@ const methods = {
 	},
 	version: {
 		call: function() {
-			const v = command("sed -n 's/^Version: //p' /usr/lib/opkg/info/luci-app-rrws.control 2>/dev/null");
+			let v = trim(command("sed -n 's/^Version: //p' /usr/lib/opkg/info/luci-app-rrws.control 2>/dev/null"));
+			if (!length(v)) {
+				// apk keeps package metadata in a flat DB, not opkg .control
+				// files: without this fallback apk builds always showed '?'.
+				v = trim(command("sed -n '/^P:luci-app-rrws$/,/^$/p' /lib/apk/db/installed 2>/dev/null | sed -n 's/^V://p'"));
+			}
 			return { version: length(v) ? v : 'unknown' };
 		}
 	},
@@ -1305,10 +1360,9 @@ const methods = {
 			auto_i1: false, masque_sni: '', masque_proto: '', masque_attempts: 0,
 			mtu: 0, dns: '',
 			best_by: '', sweep_ports: '', ping_target: '', custom_target: '',
-			tg: false, tg_only: false, tun_ping: false, tun_ping_count: 0,
-			stable_only: false,
-			full: false, ipv6: false, speed: false, speed_top: 0,
-			exclude: [], exclude_nodes: [], include_nodes: [],
+			tg: false, tun_ping: false, tun_ping_count: 0,
+			full: false, ipv6: false, speed: false,
+			exclude_nodes: [], include_nodes: [],
 			include_countries: [], exclude_countries: [],
 		},
 		call: function(req) { return save_opts(req); }

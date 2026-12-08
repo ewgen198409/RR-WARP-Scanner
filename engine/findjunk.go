@@ -147,7 +147,7 @@ func i1NoteFor(i1, label string) string {
 	case "":
 		return "no I1"
 	case i1Default:
-		return "default iCloud I1"
+		return "default I1"
 	}
 	return "custom I1"
 }
