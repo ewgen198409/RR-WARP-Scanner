@@ -419,7 +419,7 @@ cd RR-WARP-Scanner
 
 ```bash
 TARGET=x86_64 ./build.sh                  # .ipk для x86_64
-TARGET=mipsel_24kc ./build.sh 0.3.2-r1   # .ipk для mipsel_24kc
+TARGET=mipsel_24kc ./build.sh 0.3.2-r2   # .ipk для mipsel_24kc
 TARGET=aarch64_cortex-a53 ./build.sh both # .ipk и .apk
 ```
 
@@ -428,7 +428,7 @@ TARGET=aarch64_cortex-a53 ./build.sh both # .ipk и .apk
 явно. Явная версия и оба формата работают так же, как раньше:
 
 ```bash
-./build.sh 0.3.2-r1     # .ipk
+./build.sh 0.3.2-r2     # .ipk
 ./build.sh both        # .ipk и .apk
 ```
 
@@ -437,15 +437,15 @@ TARGET=aarch64_cortex-a53 ./build.sh both # .ipk и .apk
 увеличивается `z`, а ревизия сбрасывается на `r1` (например, `0.3.1-r99` →
 `0.3.2-r1`). Версия, не подходящая под схему, отклоняется.
 
-Релиз собирается по тегу: push тега `v0.3.2-r1` запускает GitHub Actions, который
-собирает шесть пакетов — `luci-app-rrws_0.3.2-r1_<арх>.ipk` и `.apk` для
+Релиз собирается по тегу: push тега `v0.3.2-r2` запускает GitHub Actions, который
+собирает шесть пакетов — `luci-app-rrws_0.3.2-r2_<арх>.ipk` и `.apk` для
 `x86_64`, `aarch64_cortex-a53`, `mipsel_24kc` — и прикрепляет их к GitHub
 Release. Локально тот же набор можно собрать так:
 
 ```bash
 for t in x86_64 aarch64_cortex-a53 mipsel_24kc; do
-  TARGET=$t ./build.sh 0.3.2-r1 ipk
-  TARGET=$t ./build.sh 0.3.2-r1 apk
+  TARGET=$t ./build.sh 0.3.2-r2 ipk
+  TARGET=$t ./build.sh 0.3.2-r2 apk
 done
 ```
 

@@ -149,6 +149,10 @@ func main() {
 	// Engine log lines must carry the same timestamps as the ucode log that
 	// merges them; install this before anything else writes to stderr.
 	flushEngineLog = enableTimestamps()
+	// The plain (non-TUI) renderer captured the real stderr at package init.
+	// Re-point it at the timestamped pipe too, or phase/progress lines bypass
+	// the writer and appear unstamped and out of order in the merged log.
+	plainOut = os.Stderr
 
 	if len(os.Args) < 2 {
 		rootUsage(os.Stderr)

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -58,10 +59,7 @@ type progressEmitter struct {
 	total int
 	done  int
 	label string
-	// sawDone marks that a phase emitted its closing doneMsg. The next barBegin
-	// after that is the speed phase, not a repeat of phase 2.
-	sawDone bool
-	mu      sync.Mutex
+	mu    sync.Mutex
 }
 
 // newProgressEmitter builds the single emitter shared by every phase of one run.
@@ -112,13 +110,17 @@ func (pe *progressEmitter) emit(msg tea.Msg) {
 			pe.pw.set(pe.label, pe.done, pe.total)
 		}
 	case barBeginMsg:
-		// The speed phase emits a barBegin after the scan's own; tell the two
-		// apart by who started them.
+		// barBeginMsg already carries the phase name. Guessing from "a done
+		// happened earlier" mislabelled every second auto-I1 pass as a speed
+		// test: auto-I1 re-runs both phases for each init-packet profile.
 		pe.total = m.total
 		pe.done = 0
-		if pe.sawDone {
+		switch {
+		case strings.HasPrefix(m.label, "Speedtest"):
 			pe.label = "speed"
-		} else {
+		case strings.HasPrefix(m.label, "Phase 1"):
+			pe.label = "phase1"
+		default:
 			pe.label = "phase2"
 		}
 		pe.pw.set(pe.label, pe.done, pe.total)
@@ -126,9 +128,8 @@ func (pe *progressEmitter) emit(msg tea.Msg) {
 		pe.done++
 		pe.pw.set(pe.label, pe.done, pe.total)
 	case doneMsg:
-		// A doneMsg ends the phase that was running, not necessarily the whole
-		// run: the scan's own done arrives before the speed phase begins.
-		pe.sawDone = true
+		// A doneMsg ends the current phase; the next barBeginMsg names the
+		// following one explicitly, so no state has to be carried here.
 		pe.pw.set(pe.label, pe.done, pe.total)
 	}
 }

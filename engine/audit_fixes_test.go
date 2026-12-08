@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -122,5 +124,69 @@ func TestDNSAllowedForScanWithoutConf(t *testing.T) {
 	applyDNS(&o)
 	if o.dns != "1.1.1.1" {
 		t.Errorf("dns = %q, want 1.1.1.1", o.dns)
+	}
+}
+
+func TestProgressLabelUsesPhaseName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "progress")
+	pe := newProgressEmitter(newProgressWriter(path))
+	cases := []struct {
+		label string
+		want  string
+	}{
+		{"Phase 1: probing reachable WARP ports", "phase1"},
+		{"Phase 2: verifying tunnels (proto=awg)", "phase2"},
+		// A second auto-I1 pass emits done then another Phase 2 bar. It is
+		// still phase 2, not the speedtest.
+		{"Phase 2: verifying tunnels (proto=awg)", "phase2"},
+		{"Speedtest phase: measuring picked endpoints one at a time", "speed"},
+	}
+	for i, c := range cases {
+		if i > 0 {
+			pe.emit(doneMsg{})
+		}
+		pe.emit(barBeginMsg{label: c.label, total: 5})
+		pe.emit(probedMsg{})
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := strings.TrimSpace(string(raw))
+		if want := c.want + ":1:5"; got != want {
+			t.Errorf("bar %d (%q): progress = %q, want %q", i, c.label, got, want)
+		}
+	}
+}
+
+func TestPlainOutGoesThroughTimestampWriter(t *testing.T) {
+	tmp, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tmp.Close()
+	realErr, realPlain := os.Stderr, plainOut
+	defer func() { os.Stderr, plainOut = realErr, realPlain }()
+	os.Stderr = tmp
+
+	flush := enableTimestamps()
+	plainOut = os.Stderr // what main now does
+	fmt.Fprintln(plainOut, "progress line")
+	fmt.Fprintln(os.Stderr, "error line")
+	flush()
+
+	data, err := os.ReadFile(tmp.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(data)
+	for _, want := range []string{"progress line", "error line"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("lost %q from timestamped log:\n%s", want, out)
+		}
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if !strings.Contains(line, "  engine  ") {
+			t.Errorf("line bypassed the timestamp writer: %q", line)
+		}
 	}
 }

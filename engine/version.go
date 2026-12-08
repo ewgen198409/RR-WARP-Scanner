@@ -15,7 +15,9 @@ import (
 )
 
 const (
-	ghLatestURL = "https://api.github.com/repos/vernette/warpscout/releases/latest"
+	// Our package versions are not upstream warpscout versions (0.3.2-r1 vs
+	// 0.19.0), so comparing against upstream produced a false "update" banner.
+	ghLatestURL = "https://api.github.com/repos/ewgen198409/RR-WARP-Scanner/releases/latest"
 
 	updateCheckTimeout = 2 * time.Second
 	updateCacheTTL     = 6 * time.Hour
