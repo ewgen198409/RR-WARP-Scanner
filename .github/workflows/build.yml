@@ -35,9 +35,10 @@ jobs:
       # 2.14.x has no `apk mkpkg` (build.sh uses --info/--script/--files), so
       # take the 3.x applet from Alpine 3.23 - the version OpenWrt 25.12 uses.
       - name: Install apk-tools
+        if: matrix.format == 'apk'
         run: |
           curl -fsSLo /tmp/apk-tools.apk \
-            https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/apk-tools-static-3.0.11-r0.apk
+            https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/apk-tools-static-3.0.15-r0.apk
           mkdir -p /tmp/apk-static
           tar -xzf /tmp/apk-tools.apk -C /tmp/apk-static sbin/apk.static
           sudo install -m 755 /tmp/apk-static/sbin/apk.static /usr/local/bin/apk
