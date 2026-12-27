@@ -15,6 +15,8 @@ WARP, проверяет каждый настоящим туннелем, из�
 Движок — статический Go-бинарник с userspace-реализацией AmneziaWG.
 
 ![Страница WARP-Scout_OpenWRT в LuCI](.github/assets/01-overview.png)
+<img width="610" height="426" alt="image" src="https://github.com/user-attachments/assets/fec35d40-cfe8-41eb-a347-fcda49f45f9d" />
+
 
 ## Содержание
 
