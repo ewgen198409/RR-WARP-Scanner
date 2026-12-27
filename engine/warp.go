@@ -120,13 +120,17 @@ type awgRange struct {
 }
 
 // HeaderProtectionKey is omitted: it encrypts the headers, so the peer must hold the key.
+// Values mirror amneziawg-go/v3 device/constants.go (RekeyAfterTime 120s,
+// RekeyTimeout 5s, RejectAfterTime 180s, KeepaliveTimeout 10s,
+// MaxTimerHandshakes = 90/5 = 18). Making them explicit keeps the scanned
+// tunnel, --json conf and exported configs describing the same parameters.
 var awg31Ranges = []*awgRange{
 	{flag: "padding", uapi: "content_padding_addition", conf: "ContentPaddingAddition", mihomo: "content-padding-addition", help: "random bytes appended inside every data packet, 0 for none", value: awg31DefaultPadding},
-	{flag: "rekey-after", uapi: "rekey_after_time", conf: "RekeyAfterTime", mihomo: "rekey-after-time", help: "seconds before a session re-handshakes"},
-	{flag: "rekey-timeout", uapi: "rekey_timeout", conf: "RekeyTimeout", mihomo: "rekey-timeout", help: "seconds to wait for a handshake answer before retrying"},
-	{flag: "reject-after", uapi: "reject_after_time", conf: "RejectAfterTime", mihomo: "reject-after-time", help: "seconds after which a session's keys are refused"},
-	{flag: "keepalive-timeout", uapi: "keepalive_timeout", conf: "KeepaliveTimeout", mihomo: "keepalive-timeout", help: "seconds of silence after sent data before a keepalive"},
-	{flag: "max-handshakes", uapi: "max_handshake_attempts", conf: "MaxHandshakeAttempts", mihomo: "max-handshakes", help: "handshake retries before giving up"},
+	{flag: "rekey-after", uapi: "rekey_after_time", conf: "RekeyAfterTime", mihomo: "rekey-after-time", help: "seconds before a session re-handshakes", value: "120"},
+	{flag: "rekey-timeout", uapi: "rekey_timeout", conf: "RekeyTimeout", mihomo: "rekey-timeout", help: "seconds to wait for a handshake answer before retrying", value: "5"},
+	{flag: "reject-after", uapi: "reject_after_time", conf: "RejectAfterTime", mihomo: "reject-after-time", help: "seconds after which a session's keys are refused", value: "180"},
+	{flag: "keepalive-timeout", uapi: "keepalive_timeout", conf: "KeepaliveTimeout", mihomo: "keepalive-timeout", help: "seconds of silence after sent data before a keepalive", value: "10"},
+	{flag: "max-handshakes", uapi: "max_handshake_attempts", conf: "MaxHandshakeAttempts", mihomo: "max-handshake-attempts", help: "handshake retries before giving up", value: "18"},
 }
 
 // Measured on heavy DPI: 16-128 padding and trailers cost nothing, padding of 200+ bytes tears tunnels down.

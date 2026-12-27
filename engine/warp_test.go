@@ -677,11 +677,12 @@ func TestMihomoName(t *testing.T) {
 	}{
 		{protoRun{kindWG, protoWG}, "WG WARP"},
 		{protoRun{kindAWG, protoAWG}, "AWG WARP"},
+		{protoRun{kindAWG31, protoAWG31}, "AWG WARP"},
 		{protoRun{kindMASQUE, protoMASQUE}, "MASQUE H3 WARP"},
 		{protoRun{kindMASQUEH2, protoMASQUEH2}, "MASQUE H2 WARP"},
 	} {
-		if got := mihomoName(tc.run); got != tc.want {
-			t.Errorf("mihomoName(%s) = %q, want %q", tc.run.name, got, tc.want)
+		if got := proxyName(tc.run); got != tc.want {
+			t.Errorf("proxyName(%s) = %q, want %q", tc.run.name, got, tc.want)
 		}
 	}
 }
@@ -1557,6 +1558,31 @@ func TestSpeedTargets(t *testing.T) {
 	want := []string{"8.47.69.10:2408", "8.47.69.11:2408", "188.114.96.5:2408"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("speedTargets = %v, want %v", got, want)
+	}
+
+	// -speed-all measures every stable working endpoint, in table order,
+	// and still excludes failed and torn ones.
+	results = append(results,
+		ok("8.47.69.12", 50, "DME"),
+		endpointResult{endpoint: "188.114.96.7:2408", ip: netip.MustParseAddr("188.114.96.7"), ok: true, durable: false},
+	)
+	got = got[:0]
+	for _, r := range speedMeasureTargets(results, 0, true) {
+		got = append(got, r.endpoint)
+	}
+	want = []string{
+		"8.47.69.10:2408", "8.47.69.11:2408", "188.114.96.5:2408",
+		"188.114.96.6:2408", "8.47.69.12:2408",
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("speedMeasureTargets(all) = %v, want %v", got, want)
+	}
+	got = got[:0]
+	for _, r := range speedMeasureTargets(results, 2, true) {
+		got = append(got, r.endpoint)
+	}
+	if strings.Join(got, ",") != "8.47.69.10:2408,8.47.69.11:2408" {
+		t.Errorf("speedMeasureTargets(all, top=2) = %v", got)
 	}
 }
 

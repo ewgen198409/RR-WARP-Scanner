@@ -6,6 +6,7 @@
 'require view.rrws.widgets as wdg';
 'require view.rrws.css as rrwsCss';
 'require view.rrws.results as resultsView';
+'require view.rrws.socksreport as socksReport';
 
 // WARP-Scout_OpenWRT - LuCI front end for the /usr/bin/rrws engine. The page is
 // split into sibling modules: rpc (transport), format (conf, badges, colours),
@@ -33,6 +34,10 @@ var callStopTool      = rrwsRpc.callStopTool;
 var callToolStatus    = rrwsRpc.callToolStatus;
 var callToolResult    = rrwsRpc.callToolResult;
 var callRenderConfig  = rrwsRpc.callRenderConfig;
+var callSocksStatus   = rrwsRpc.callSocksStatus;
+var callStartSocks    = rrwsRpc.callStartSocks;
+var callStopSocks     = rrwsRpc.callStopSocks;
+var callSocksTest     = rrwsRpc.callSocksTest;
 
 var mkCheckList     = wdg.mkCheckList;
 var checkListValues = wdg.checkListValues;
@@ -40,6 +45,31 @@ var chkLabel        = wdg.chkLabel;
 var copyText        = fmt.copyText;
 
 var versionText = '?';
+
+// [url, human label]: speed presets use bodies large enough (>8 KB) for curl's
+// throughput number to be meaningful, quick checks use lightweight 204/404s.
+var SOCKS_URLS = [
+	['https://www.cloudflare.com/cdn-cgi/trace', 'Выход, узел и страна (Cloudflare)'],
+	['https://speed.cloudflare.com/__down?bytes=1000000', 'Скорость: Cloudflare (1 МБ)'],
+	['https://www.youtube.com/results?search_query=cloudflare', 'Скорость: YouTube (~1,8 МБ)'],
+	['https://t.me/s/telegram', 'Скорость: Telegram (~125 КБ)'],
+	['https://www.youtube.com/generate_204', 'YouTube: доступ (204)'],
+	['https://www.youtube.com', 'YouTube: главная (~0,9 МБ)'],
+	['https://api.telegram.org/getMe', 'Telegram API: доступ (404 без токена)'],
+	['https://t.me', 'Telegram: веб (302)'],
+	['https://ipinfo.io/json', 'IP и геолокация'],
+	['https://www.google.com/generate_204', 'Google: доступ (204)'],
+	['https://api.ipify.org', 'Внешний IP'],
+	['https://speed.cloudflare.com/meta', 'Данные Cloudflare (иногда 403)']
+];
+var SOCKS_DEFAULT_URL = SOCKS_URLS[0][0];
+
+// Covers exit/geo, real throughput on three services, and quick YouTube /
+// Telegram reachability. Each URL is a separate bounded call (8s max).
+var SOCKS_SUITE = [
+	SOCKS_URLS[0][0], SOCKS_URLS[1][0], SOCKS_URLS[2][0],
+	SOCKS_URLS[3][0], SOCKS_URLS[4][0], SOCKS_URLS[6][0]
+];
 
 // Rendered dropdown handles, keyed by purpose ('subnets', 'excludeNodes',
 // 'includeNodes'). Filled in renderScan(), read in collectAndSave().
@@ -313,8 +343,43 @@ return view.extend({
 			if (node) row.appendChild(node);
 			return row;
 		};
-		// A numeric field with REAL validation. min/max alone are only a browser
+		// A numeric/text field with REAL validation. min/max alone are only a
+		// browser hint: we block the launch while any field is invalid.
 		var invalidFields = [];
+		var updateActions = function() {
+			// Hidden fields (AWG31 inputs under a non-AWG31 protocol) must not
+			// block a run on values that are not used by it.
+			var bad = invalidFields.some(function(inp) { return inp.offsetParent !== null; });
+			if (self.startBtn) self.startBtn.disabled = bad;
+			if (self.findJunkBtn) self.findJunkBtn.disabled = bad;
+			if (self.findSniBtn) self.findSniBtn.disabled = bad;
+			if (self.syncSocksUi) self.syncSocksUi();
+		};
+		var setFieldError = function(inp, err, msg) {
+			if (msg) {
+				inp.style.borderColor = '#e05a5a';
+				inp.style.boxShadow = '0 0 0 1px #e05a5a';
+				err.textContent = msg;
+				err.style.display = 'block';
+			} else {
+				inp.style.borderColor = '';
+				inp.style.boxShadow = '';
+				err.style.display = 'none';
+			}
+			var i = invalidFields.indexOf(inp);
+			if (msg && i < 0) invalidFields.push(inp);
+			else if (!msg && i >= 0) invalidFields.splice(i, 1);
+			updateActions();
+		};
+		var watchField = function(inp, err, check) {
+			var run = function() { setFieldError(inp, err, check(String(inp.value).trim())); };
+			// 'input' so the error clears as soon as the value becomes valid, and
+			// so a user typing "999" sees the problem before pressing anything.
+			inp.addEventListener('input', run);
+			inp.addEventListener('change', run);
+			window.setTimeout(run, 0);
+			return run;
+		};
 		var num = function(name, val, min, max, w, hint, allowZero) {
 			var row = E('div', { style: 'display:inline-block;vertical-align:top' });
 			var inp = E('input', {
@@ -331,38 +396,86 @@ return view.extend({
 			row.appendChild(note);
 			row.appendChild(err);
 
-			var check = function() {
-				var raw = String(inp.value).trim();
-				var msg = '';
-				if (raw === '') {
-					msg = 'Укажите значение (' + min + '–' + max + ').';
-				} else if (!/^-?\d+$/.test(raw)) {
-					msg = 'Только целое число.';
-				} else {
-					var n = parseInt(raw, 10);
-					if (n < min && !(allowZero && n === 0)) msg = 'Минимум ' + min + '.';
-					else if (n > max) msg = 'Максимум ' + max + '.';
+			watchField(inp, err, function(raw) {
+				if (raw === '') return 'Укажите значение (' + min + '–' + max + ').';
+				if (!/^-?\d+$/.test(raw)) return 'Только целое число.';
+				var n = parseInt(raw, 10);
+				if (n < min && !(allowZero && n === 0)) return 'Минимум ' + min + '.';
+				if (n > max) return 'Максимум ' + max + '.';
+				return '';
+			});
+			return row;
+		};
+		// Validators shared with the engine's flag checks (flags.go / pools.go).
+		var isIPv4 = function(v) {
+			var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v);
+			if (!m) return false;
+			for (var i = 1; i <= 4; i++) if (parseInt(m[i], 10) > 255) return false;
+			return true;
+		};
+		var isIPv6 = function(v) {
+			return v.indexOf(':') >= 0 && /^[0-9a-fA-F:.]+$/.test(v) &&
+				(v.match(/:/g) || []).length >= 2;
+		};
+		var isIP = function(v) { return isIPv4(v) || isIPv6(v); };
+		var checkDNS = function(raw) {
+			if (!raw) return '';
+			var items = raw.split(',');
+			for (var i = 0; i < items.length; i++) {
+				var v = items[i].trim();
+				if (!isIP(v)) return 'DNS: только IP-адреса через запятую (не домены).';
+			}
+			return '';
+		};
+		var checkTarget = function(raw) {
+			if (!raw) return '';
+			var items = raw.split(','), family = '';
+			for (var i = 0; i < items.length; i++) {
+				var v = items[i].trim();
+				var slash = v.indexOf('/');
+				var addr = slash < 0 ? v : v.slice(0, slash);
+				var v4 = isIPv4(addr), v6 = isIPv6(addr);
+				if (!v4 && !v6) return 'Цель: IP или CIDR, через запятую.';
+				var f = v4 ? '4' : '6';
+				if (family && family !== f) return 'Цель: не смешивайте IPv4 и IPv6 в одном скане.';
+				family = f;
+				if (slash >= 0) {
+					var bits = v.slice(slash + 1);
+					if (!/^\d+$/.test(bits)) return 'Цель: неверная маска CIDR.';
+					if (v4 && parseInt(bits, 10) < 20) return 'Цель IPv4: маска /20 или уже.';
+					if (parseInt(bits, 10) > (v4 ? 32 : 128)) return 'Цель: маска CIDR слишком большая.';
 				}
-				if (msg) {
-					inp.style.borderColor = '#e05a5a';
-					inp.style.boxShadow = '0 0 0 1px #e05a5a';
-					err.textContent = msg;
-					err.style.display = 'block';
-				} else {
-					inp.style.borderColor = '';
-					inp.style.boxShadow = '';
-					err.style.display = 'none';
-				}
-				var i = invalidFields.indexOf(inp);
-				if (msg && i < 0) invalidFields.push(inp);
-				else if (!msg && i >= 0) invalidFields.splice(i, 1);
-				if (self.startBtn) self.startBtn.disabled = invalidFields.length > 0;
-			};
-			// 'input' so the error clears as soon as the value becomes valid, and
-			// so a user typing "999" sees the problem before pressing anything.
-			inp.addEventListener('input', check);
-			inp.addEventListener('change', check);
-			window.setTimeout(check, 0);
+			}
+			return '';
+		};
+		var checkPingTarget = function(raw) {
+			if (!raw) return '';
+			if (isIP(raw)) return '';
+			if (/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(raw)) return '';
+			return 'Цель пинга: IP-адрес или hostname.';
+		};
+		var checkRange = function(raw) {
+			if (!raw) return '';
+			var m = /^(\d+)(?:-(\d+))?$/.exec(raw);
+			if (!m) return 'Нужно число N или диапазон MIN-MAX.';
+			if (m[2] != null && parseInt(m[1], 10) > parseInt(m[2], 10))
+				return 'MIN не должен быть больше MAX.';
+			return '';
+		};
+		var textVal = function(name, val, w, hint, check, placeholder) {
+			var row = E('div', { style: 'display:inline-block;vertical-align:top' });
+			var inp = E('input', {
+				type: 'text', name: name, value: val == null ? '' : val,
+				style: 'width:' + (w || 220) + 'px;max-width:100%',
+				placeholder: placeholder || ''
+			});
+			var err = E('div', {
+				style: 'color:#e05a5a;font-size:11px;margin-top:2px;display:none;max-width:320px'
+			});
+			row.appendChild(inp);
+			if (hint) row.appendChild(E('div', { style: 'color:#777;font-size:11px;margin-top:2px' }, hint));
+			row.appendChild(err);
+			watchField(inp, err, check);
 			return row;
 		};
 
@@ -418,7 +531,10 @@ return view.extend({
 			// Full: every address; the engine ignores -n, keep the field valid.
 			setVal('sample', id === 'full' ? 1 : 5);
 			setVal('full', id === 'full');
-			setVal('tun_ping', id !== 'standard');
+			// The engine turns -P on whenever -ping-target is set; mirror that
+			// so the checkbox never claims "off" while the run measures it.
+			var targetEl = sec.querySelector('[name="ping_target"]');
+			setVal('tun_ping', id !== 'standard' || !!(targetEl && targetEl.value.trim()));
 			setVal('tun_ping_count', 10);
 			paintPreset();
 			// The probe checkbox just changed: bring the fields it owns in line.
@@ -442,16 +558,21 @@ return view.extend({
 		[['awg', 'AmneziaWG (обфусцированный)'],
 		 ['awg31', 'AmneziaWG 3.1 (расширенная обфускация)'],
 		 ['wg', 'WireGuard (чистый, часто режется DPI)'],
-		 ['masque', 'MASQUE H3'],
-		 ['masque-h2', 'MASQUE H2']].forEach(function(o) {
+		 ['masque', 'MASQUE (QUIC / H3, -p masque)'],
+		 ['masque-h2', 'MASQUE H2 (TCP / H2, -p masque-h2)']].forEach(function(o) {
 			var opt = E('option', { value: o[0] }, o[1]);
 			if (s.proto === o[0]) opt.selected = true;
 			protoSel.appendChild(opt);
 		});
 		sec.appendChild(f('Протокол', protoSel));
+		var wgWarn = E('div', {
+			style: 'display:none;color:#e05a5a;font-size:12px;margin:-6px 0 10px 230px'
+		}, 'Чистый WireGuard часто блокируется DPI: фаза 1 может не найти ни одного порта. ' +
+		   'Для этой сети используйте AmneziaWG 3.1 (или AmneziaWG).');
+		sec.appendChild(wgWarn);
 		// find-sni discovers the MASQUE transport and saves it on the router.
 		// Carry it in a hidden field so a later generic save does not reset a
-		// discovered H2 SNI back to plain MASQUE H3.
+		// discovered H2 SNI back to the base MASQUE (QUIC / H3) transport.
 		self.masqueProto = s.masque_proto === 'masque-h2' ? 'masque-h2' : 'masque';
 		sec.appendChild(E('input', { type: 'hidden', name: 'masque_proto', value: self.masqueProto }));
 		// MASQUE SNI and its retry count are only meaningful for a MASQUE run.
@@ -463,12 +584,15 @@ return view.extend({
 		masqueFields.appendChild(f('Попытки MASQUE', num('masque_attempts', s.masque_attempts || 3, 1, 20, 70)));
 		var syncMasqueFields = function() {
 			masqueFields.style.display = (protoSel.value || '').indexOf('masque') === 0 ? '' : 'none';
+			wgWarn.style.display = protoSel.value === 'wg' ? '' : 'none';
 		};
 		protoSel.addEventListener('change', syncMasqueFields);
 		syncMasqueFields();
 		sec.appendChild(masqueFields);
 		sec.appendChild(f('Целевой адрес / CIDR (опционально)',
-			E('input', { type: 'text', name: 'custom_target', value: s.custom_target || '', placeholder: 'IP или CIDR, через запятую' })));
+			textVal('custom_target', s.custom_target || '', 320,
+				'IP или CIDR, через запятую; IPv4 от /20, одна адресная семья', checkTarget,
+				'например 188.114.96.0/24')));
 
 		var tgChk = E('input', { type: 'checkbox', name: 'tg' });
 		if (s.tg) tgChk.checked = true;
@@ -485,18 +609,22 @@ return view.extend({
 		var tpCountRow = num('tun_ping_count', s.tun_ping_count == null ? 10 : s.tun_ping_count,
 			5, 60, 70, 'echoes в серии, 5–60: больше ловит поздние обрывы, но дольше');
 		sec.appendChild(f('Эхо-пакетов (TUN PING)', tpCountRow));
-		var pingTargetRow = f('Цель пинга внутри туннеля', E('input', {
-			type: 'text', name: 'ping_target', value: s.ping_target || '', placeholder: 'IP или hostname'
-		}));
+		var pingTargetRow = f('Цель пинга внутри туннеля',
+			textVal('ping_target', s.ping_target || '1.1.1.1', 220,
+				'по умолчанию 1.1.1.1; IP или hostname для проверки TUN PING',
+				checkPingTarget));
 		sec.appendChild(pingTargetRow);
 		var autoI1 = E('input', { type: 'checkbox', name: 'auto_i1' });
 		autoI1.checked = !!s.auto_i1;
 		sec.appendChild(f('', chkLabel(autoI1, ' Авто-перебор I1 (только init packet)')));
-		sec.appendChild(E('div', { 'class': 'text-muted', style: 'font-size:12px;margin:-4px 0 10px 230px' },
-			'Перебирает только первый пакет. Jc/Jmin/Jmax и SNI не подбирает — для этого есть инструменты ниже.'));
+		var i1ModeNote = E('div', { 'class': 'text-muted', style: 'font-size:12px;margin:-4px 0 10px 230px' },
+			'Перебирает только первый пакет. Jc/Jmin/Jmax и SNI не подбирает — для этого есть инструменты ниже.');
+		sec.appendChild(i1ModeNote);
 
-		// The echo count and ping target are meaningless without the probe, and
-		// the engine rejects --ping-target on its own.
+		// The echo count and ping target are only used with the probe; without it
+		// build_scan_args does not pass --ping-target (the engine rejects it alone).
+		// Keep the target's value visible but disabled so the form always shows the
+		// address TUN PING will use once enabled.
 		var syncTpUi = function() {
 			var on = tpChk.checked;
 			var inp = tpCountRow.querySelector('input');
@@ -508,7 +636,7 @@ return view.extend({
 			if (target) target.disabled = !on;
 			pingTargetRow.style.opacity = on ? '1' : '.5';
 		};
-		tpChk.addEventListener('change', syncTpUi);
+		tpChk.addEventListener('change', function() { syncTpUi(); self.persist(); });
 		// Android's resolver turns on the burst and raises it to 10 echoes when
 		// the ping target is filled. Without that the value was simply dropped.
 		var targetInput = pingTargetRow.querySelector('input');
@@ -518,7 +646,11 @@ return view.extend({
 			if (this.value.trim()) {
 				tpChk.checked = true;
 				if (countInput && (!(count > 0) || count < 10)) countInput.value = '10';
-				if (self.scanPreset === 'standard') self.scanPreset = 'custom';
+				if (self.scanPreset === 'standard') {
+					self.scanPreset = 'custom';
+					preset = 'custom';
+					paintPreset();
+				}
 			}
 			syncTpUi();
 		});
@@ -531,8 +663,12 @@ return view.extend({
 			return c;
 		};
 
+		// Filters only apply to the WG/AWG endpoint pools. For MASQUE they are
+		// hidden and skipped by the backend without discarding saved choices.
+		var filterSections = [];
 		var addSection = function(title, hint, selected, choices, placeholder, items, key) {
 			var wrap = E('div', { class: 'cbi-section rrws-panel' });
+			filterSections.push(wrap);
 			wrap.appendChild(E('h3', {}, title));
 			wrap.appendChild(E('p', { class: 'text-muted', style: 'margin:2px 0 8px 0' }, hint));
 			var dd = mkCheckList(selected, choices, placeholder);
@@ -558,6 +694,7 @@ return view.extend({
 		countryRow.appendChild(E('input', { type: 'text', name: 'exclude_countries',
 			value: (s.exclude_countries || []).join(', '), style: 'width:150px;max-width:100%', placeholder: 'исключить: RU, US' }));
 		countryBox.appendChild(f('Коды стран', countryRow));
+		filterSections.push(countryBox);
 		sec.appendChild(countryBox);
 
 		addSection('Исключить узлы', 'Эндпоинты на отмеченных узлах будут убраны из результата. Код узла — IATA-код города, где стоит сервер Cloudflare: ARN — Стокгольм, FRA — Франкфурт, AMS — Амстердам, DME — Москва.',
@@ -565,6 +702,17 @@ return view.extend({
 
 		addSection('Только узлы', 'Оставить только эндпоинты на отмеченных узлах. Пусто — без ограничения.',
 			s.include_nodes || [], mkChoices(s.nodes || []), 'Только узлы...', 4, 'includeNodes');
+
+		var filterNote = E('div', { 'class': 'text-muted', style: 'font-size:12px;margin:0 0 10px' },
+			'Фильтры узлов и стран работают только для WG/AWG; для MASQUE они скрыты и не применяются.');
+		sec.appendChild(filterNote);
+		var syncFilterUi = function() {
+			var masque = (protoSel.value || '').indexOf('masque') === 0;
+			for (var i = 0; i < filterSections.length; i++)
+				filterSections[i].style.display = masque ? 'none' : '';
+			filterNote.style.display = masque ? '' : 'none';
+		};
+		protoSel.addEventListener('change', syncFilterUi);
 
 		// --- advanced: obfuscation ---------------------------------------
 		var adv = E('div', { 'class': 'cbi-section rrws-panel' });
@@ -589,13 +737,38 @@ return view.extend({
 			i1Sel.appendChild(opt);
 		});
 		advBody.appendChild(f('Генерировать I1', i1Sel));
+		var genI1Hint = E('div', {
+			'class': 'text-muted', style: 'font-size:12px;margin:-4px 0 8px 230px'
+		});
+		var genI1Enable = E('button', {
+			type: 'button', 'class': 'btn cbi-button',
+			style: 'margin-left:6px;font-size:12px;padding:1px 6px'
+		}, 'Снять «Авто-перебор I1»');
+		genI1Enable.addEventListener('click', function() {
+			autoI1.checked = false;
+			syncAWGFields();
+			self.persist();
+		});
+		advBody.appendChild(genI1Hint);
 		// max-width alongside width: on a phone a fixed 280/380px input is wider
 		// than the screen and gave the whole page a horizontal scrollbar. The
 		// max-width lets it shrink and the width in px keeps the desktop look.
 		advBody.appendChild(f('I1-sni (хост для маскировки)',
-			E('input', { type: 'text', name: 'i1_sni', style: 'width:280px;max-width:100%', value: s.i1_sni || '' })));
+			textVal('i1_sni', s.i1_sni || '', 280,
+				'применяется только вместе с генерацией I1', function() { return ''; })));
 		advBody.appendChild(f('Свой I1',
-			E('input', { type: 'text', name: 'i1', style: 'width:380px;max-width:100%', value: s.i1 || '', placeholder: '(по умолчанию — встроенный)' })));
+			textVal('i1', s.i1 || '', 380,
+				'<...> или none без I1; отключает авто-перебор и генерацию',
+				function(raw) {
+					if (!raw || raw === 'none') return '';
+					return /^[^\s"']*$/.test(raw) ? '' : 'I1: без пробелов и кавычек.';
+				}, '(по умолчанию — встроенный)')));
+		// Exact defaults from amneziawg-go/v3 (engine/warp.go awg31Ranges).
+		// Shown in placeholders and written into every exported config.
+		var awg31Defaults = {
+			padding: '16-128', rekey_after: '120', rekey_timeout: '5',
+			reject_after: '180', keepalive_timeout: '10', max_handshakes: '18'
+		};
 		var awg31Fields = [
 			['padding', 'ContentPaddingAddition', '--padding'],
 			['rekey_after', 'RekeyAfterTime', '--rekey-after'],
@@ -606,15 +779,17 @@ return view.extend({
 		];
 		var awg31Box = E('div', {});
 		awg31Box.appendChild(E('h4', {}, 'Параметры AmneziaWG 3.1'));
+		awg31Box.appendChild(E('div', { 'class': 'text-muted', style: 'font-size:12px;margin:2px 0 8px' },
+			'Поля заполнены значениями по умолчанию движка (секунды / число попыток); ' +
+			'они же попадают в экспортируемый конфиг. Пустое поле — снова значение по умолчанию. ' +
+			'Формат: число N или диапазон MIN-MAX.'));
 		awg31Fields.forEach(function(p) {
-			// Padding always has an effective value (the engine default), so
-			// show it instead of an empty field that contradicts the export.
-			var value = s['awg31_' + p[0]] || (p[0] === 'padding' ? '16-128' : '');
-			awg31Box.appendChild(f(p[1], E('input', {
-				type: 'text', name: 'awg31_' + p[0],
-				value: value,
-				placeholder: 'по умолчанию движка'
-			})));
+			// Show the effective engine default rather than an empty field, so
+			// the form matches the scanned and exported parameters.
+			var value = s['awg31_' + p[0]] || awg31Defaults[p[0]];
+			awg31Box.appendChild(f(p[1],
+				textVal('awg31_' + p[0], value, 120, '', checkRange,
+					'по умолчанию: ' + awg31Defaults[p[0]])));
 		});
 		var disableCookiesChk = E('input', { type: 'checkbox', name: 'awg31_disable_cookies' });
 		disableCookiesChk.checked = !!s.awg31_disable_cookies;
@@ -627,23 +802,57 @@ return view.extend({
 			awg31Box.style.display = on ? '' : 'none';
 			randomTrailersChk.disabled = !on;
 			disableCookiesChk.disabled = !on;
+			updateActions();
 		};
 		protoSel.addEventListener('change', updateAwg31);
 		updateAwg31();
 		advBody.appendChild(awg31Box);
+
+		var i1Input = sec.querySelector('[name="i1"]');
+		var i1SniInput = sec.querySelector('[name="i1_sni"]');
+		// Our I1 has three mutually exclusive modes, matching build_scan_args:
+		//   explicit -i1  >  -auto-i1  >  -gen-i1  >  engine default.
+		// Disable whichever controls lost, and show which mode will actually run,
+		// so a user cannot set all three and wonder which one won.
 		var syncAWGFields = function() {
 			var on = protoSel.value === 'awg' || protoSel.value === 'awg31';
 			junkRow.style.opacity = on ? '1' : '.5';
 			junkRow.querySelectorAll('input').forEach(function(input) { input.disabled = !on; });
-			i1Sel.disabled = !on;
-			var i1Input = sec.querySelector('[name="i1"]');
-			var i1SniInput = sec.querySelector('[name="i1_sni"]');
-			var autoI1Input = sec.querySelector('[name="auto_i1"]');
-			if (i1Input) i1Input.disabled = !on;
-			if (i1SniInput) i1SniInput.disabled = !on;
-			if (autoI1Input) autoI1Input.disabled = !on;
+			var customI1 = !!(i1Input && i1Input.value.trim());
+			var autoOn = !customI1 && autoI1.checked;
+			var genOn = !customI1 && !autoOn && !!i1Sel.value;
+			i1Sel.disabled = !on || customI1 || autoOn;
+			autoI1.disabled = !on || customI1 || genOn;
+			if (i1Input) i1Input.disabled = !on || autoOn || genOn;
+			if (i1SniInput) i1SniInput.disabled = !on || !genOn;
+			if (i1ModeNote) {
+				if (!on) i1ModeNote.style.display = 'none';
+				else {
+					i1ModeNote.style.display = '';
+					i1ModeNote.textContent = customI1
+						? 'Используется свой I1 — авто-перебор и генерация отключены.'
+						: autoOn
+							? 'Авто-перебор I1: перебираются встроенные профили (только первый пакет). Чтобы выбрать «Генерировать I1», снимите эту галочку.'
+							: genOn
+								? 'Генерация I1: ' + i1Sel.value + (i1SniInput.value.trim() ? ', SNI ' + i1SniInput.value.trim() : '') + '.'
+								: 'Используется встроенный I1 движка (профиль Android по умолчанию).';
+				}
+			}
+			while (genI1Hint.firstChild) genI1Hint.removeChild(genI1Hint.firstChild);
+			if (!on) genI1Hint.textContent = 'Доступно для AWG и AWG 3.1.';
+			else if (customI1) genI1Hint.textContent = 'Неактивно: задан свой I1 — очистите поле «Свой I1».';
+			else if (autoOn) {
+				genI1Hint.appendChild(document.createTextNode('Неактивно: включён «Авто-перебор I1».'));
+				genI1Hint.appendChild(genI1Enable);
+			}
+			genI1Hint.style.display = genI1Hint.textContent ? '' : 'none';
+			updateActions();
 		};
 		protoSel.addEventListener('change', syncAWGFields);
+		autoI1.addEventListener('change', syncAWGFields);
+		i1Sel.addEventListener('change', syncAWGFields);
+		if (i1Input) i1Input.addEventListener('input', syncAWGFields);
+		if (i1SniInput) i1SniInput.addEventListener('input', syncAWGFields);
 		syncAWGFields();
 		var portRow = f('Только порт', num('port', s.port, 0, 65535, 90, '0 — искать автоматически; иначе 1–65535'));
 		var portInput = portRow.querySelector('input');
@@ -685,22 +894,32 @@ return view.extend({
 		adv.appendChild(advBody);
 		sec.appendChild(adv);
 
-		// --- speed test section -------------------------------------------
+		// --- speed, interface and ranking --------------------------------
 		var spSection = E('div', { 'class': 'cbi-section rrws-panel' });
-		spSection.appendChild(E('h3', {}, 'Тест скорости'));
+		spSection.appendChild(E('h3', {}, 'Скорость, MTU и DNS'));
 		spSection.appendChild(E('p', { 'class': 'text-muted', style: 'margin:2px 0 8px 0' },
-			'Замер download внутри туннеля, по одному эндпоинту за раз. Как в Android: отдельный ' +
-			'переключатель плюс автоматический запуск при выборе «Лучший по скорости».'));
+			'MTU и DNS используются при проверке туннелей и попадают в экспортируемый конфиг; ' +
+			'замер скорости идёт по одному эндпоинту за раз, как в Android.'));
 
 		var speedChk = E('input', { type: 'checkbox', name: 'speed' });
 		speedChk.checked = !!s.speed || (s.best_by || 'ping') === 'speed';
 		spSection.appendChild(f('', chkLabel(speedChk, ' Измерять скорость внутри туннеля')));
 
+		var speedAllChk = E('input', { type: 'checkbox', name: 'speed_all' });
+		speedAllChk.checked = !!s.speed_all;
+		spSection.appendChild(f('', chkLabel(speedAllChk, ' Замерять скорость всех')));
+		var speedAllWarn = E('div', {
+			'class': 'text-muted',
+			style: 'margin:-4px 0 8px 20px;font-size:12px'
+		}, 'Внимание: каждый найденный туннель измеряется отдельно — это очень долго.');
+		spSection.appendChild(speedAllWarn);
+
 		spSection.appendChild(f('MTU', num('mtu', s.mtu == null ? 1280 : s.mtu, 576, 1500, 80,
 			'1280 — рекомендуемое; 0 — не указывать MTU в конфиге', true)));
-		spSection.appendChild(f('DNS (через запятую)', E('input', {
-			type: 'text', name: 'dns', value: s.dns || '', placeholder: 'по умолчанию Cloudflare'
-		})));
+		spSection.appendChild(f('DNS (через запятую)',
+			textVal('dns', s.dns || '', 280,
+				'только IP-адреса; для экспорта AmneziaVPN — 1–2 IPv4', checkDNS,
+				'по умолчанию Cloudflare')));
 		var bestBySel = E('select', { name: 'best_by' });
 		[['ping', 'Пинг'], ['speed', 'Скорость']].forEach(function(o) {
 			var opt = E('option', { value: o[0] }, o[1]);
@@ -710,10 +929,19 @@ return view.extend({
 		spSection.appendChild(f('Выбирать лучший по', bestBySel));
 		// Required by the ranking choice: the switch is checked and locked,
 		// exactly like the Android screen's speedTest when bestBy == speed.
+		// "All" only has meaning while speed measurement is on: disable and
+		// clear it when the measurement is switched off, so the form cannot
+		// show an active option that is never sent to the engine.
 		var syncSpeed = function() {
 			if (bestBySel.value === 'speed') speedChk.checked = true;
 			speedChk.disabled = bestBySel.value === 'speed';
+			var measuring = speedChk.checked || bestBySel.value === 'speed';
+			speedAllChk.disabled = !measuring;
+			if (!measuring) speedAllChk.checked = false;
+			speedAllWarn.style.color = (measuring && speedAllChk.checked) ? '#c2410c' : '';
+			speedAllWarn.style.fontWeight = (measuring && speedAllChk.checked) ? '600' : '';
 		};
+		speedChk.addEventListener('change', syncSpeed);
 		bestBySel.addEventListener('change', syncSpeed);
 		syncSpeed();
 
@@ -745,6 +973,8 @@ return view.extend({
 					// were already locked above - unlock them here as well.
 					self.setAccountActionsEnabled(true);
 				});
+			}, function(e) {
+				ui.addNotification(null, E('p', {}, 'Не удалось сохранить настройки: ' + (e && e.message ? e.message : e)), 'error');
 			});
 		});
 
@@ -758,15 +988,17 @@ return view.extend({
 		// The scan actions go below the settings and tools, as in the Android
 		// form, instead of sitting above everything they control.
 
-		// These are the Android app's Tools functions and stay available all
-		// the time: neither command depends on the protocol chosen for the
-		// ordinary scan (find-junk is always AWG, find-sni takes its MASQUE
-		// transport from "Протокол" above), so disabling them was wrong.
+		// Both tools stay available regardless of the scan protocol:
+		// find-junk is always AWG, find-sni uses the saved MASQUE transport
+		// (shown in the hint below), not the current protocol selector.
 		var toolsBox = E('div', { 'class': 'cbi-section rrws-panel', style: 'margin:14px 0' });
 		toolsBox.appendChild(E('h3', {}, 'Инструменты подбора обфускации'));
-		toolsBox.appendChild(E('p', { 'class': 'text-muted', style: 'font-size:13px;margin:4px 0 10px' },
+		toolsBox.appendChild(E('p', { 'class': 'text-muted', style: 'font-size:13px;margin:4px 0 6px' },
 			'Доступны всегда, независимо от выбранного протокола. Подбирают параметры, которые проходят через сеть, ' +
 			'и сохраняют результат в форму; обычный скан после этого запускается вручную.'));
+		var toolsHintEl = E('div', { 'class': 'text-muted', style: 'font-size:12px;margin:0 0 10px' }, '');
+		toolsBox.appendChild(toolsHintEl);
+		self.toolsHintEl = toolsHintEl;
 		var toolsRow = E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' });
 		var junkBtn = E('button', { 'class': 'btn cbi-button' }, 'Найти AWG-параметры');
 		junkBtn.title = 'Подбор Jc/Jmin/Jmax и I1 для AmneziaWG (аналог find-junk)';
@@ -780,7 +1012,7 @@ return view.extend({
 		});
 		toolsRow.appendChild(junkBtn);
 		var sniBtn = E('button', { 'class': 'btn cbi-button' }, 'Найти MASQUE SNI');
-		sniBtn.title = 'Подбор SNI для MASQUE H3/H2 (аналог find-sni)';
+		sniBtn.title = 'Подбор SNI для MASQUE (QUIC/H3) и MASQUE H2 (TCP) — аналог find-sni';
 		sniBtn.addEventListener('click', function() {
 			self.collectAndSave().then(function() {
 				callFindSNI().then(function(r) {
@@ -817,15 +1049,14 @@ return view.extend({
 		this.toolLogEl = toolLog;
 		this.toolsWrap = null;
 		sec.appendChild(toolsBox);
-		sec.appendChild(btnRow);
+		// SOCKS5 comes right after the tools; buttons, progress, live list and
+		// results all follow below it.
 
 		// --- progress -----------------------------------------------------
 		var bar = E('div', { style: 'height:8px;background:#333;border-radius:4px;overflow:hidden;display:none' },
 			E('div', { style: 'height:100%;width:0%;background:#4a8;transition:width .3s' }));
 		var barInner = bar.firstChild;
 		var statusLine = E('div', { style: 'margin:8px 0;color:#bbb' }, 'Готово.');
-		sec.appendChild(bar);
-		sec.appendChild(statusLine);
 		this.barEl = bar;
 		this.barInner = barInner;
 		this.statusEl = statusLine;
@@ -833,6 +1064,157 @@ return view.extend({
 		this.findJunkBtn = junkBtn;
 		this.findSniBtn = sniBtn;
 		this.stopBtn = stopBtn;
+
+		// --- live tunnels (while the scan runs) ---------------------------
+		var liveBox = E('div', { 'class': 'cbi-section rrws-panel', style: 'display:none;margin:10px 0' });
+		liveBox.appendChild(E('h3', {}, 'Найденные туннели (во время скана)'));
+		var liveList = E('div', { style: 'font-size:12px' });
+		liveBox.appendChild(liveList);
+		this.liveBoxEl = liveBox;
+		this.liveListEl = liveList;
+
+		// --- SOCKS5 proxy -------------------------------------------------
+		// Above the results: one tunnel from the last scan exposed as a local
+		// SOCKS5 proxy for live checks (curl / browser / geo lookup).
+		// The whole section is only active when a scan produced working rows.
+		var socksBox = E('div', { 'class': 'cbi-section rrws-panel', style: 'margin:10px 0' });
+		var socksTitle = E('h3', {}, 'SOCKS5-прокси (тест туннеля)');
+		socksBox.appendChild(socksTitle);
+		socksBox.appendChild(E('div', { 'class': 'text-muted', style: 'font-size:12px;margin:2px 0 10px' },
+			'Поднимает один туннель к выбранному эндпоинту с параметрами последнего скана и отдаёт его как локальный SOCKS5. ' +
+			'Только для проверки: без reconnect и failover, при обрыве DPI прокси перестаёт работать; ' +
+			'для постоянного использования скачайте конфиг.'));
+
+		var socksEpSel = E('select', { name: 'socks_endpoint', style: 'max-width:100%' });
+		socksEpSel.appendChild(E('option', { value: '' }, '— выберите рабочий туннель —'));
+		socksBox.appendChild(f('Эндпоинт из результата (пинг / скорость)', socksEpSel));
+		var socksEpManual = E('input', {
+			type: 'text', name: 'socks_endpoint_manual',
+			placeholder: 'или введите IP:PORT вручную',
+			style: 'width:240px;max-width:100%'
+		});
+		socksBox.appendChild(f('Свой эндпоинт', socksEpManual));
+
+		var socksPort = E('input', {
+			type: 'number', name: 'socks_port', min: '1', max: '65535',
+			value: s.socks_port || 1080, style: 'width:90px'
+		});
+		var socksListen = E('select', { name: 'socks_listen' });
+		[['127.0.0.1', '127.0.0.1 (только с роутера)'],
+		 ['0.0.0.0', '0.0.0.0 (доступно из LAN)']].forEach(function(o) {
+			var opt = E('option', { value: o[0] }, o[1]);
+			opt.selected = (s.socks_listen || '127.0.0.1') === o[0];
+			socksListen.appendChild(opt);
+		});
+		var socksNetRow = E('span', {});
+		socksNetRow.appendChild(socksPort);
+		socksNetRow.appendChild(document.createTextNode(' '));
+		socksNetRow.appendChild(socksListen);
+		socksBox.appendChild(f('Порт / адрес прослушивания', socksNetRow));
+		var socksIdle = E('select', { name: 'socks_idle_minutes' });
+		[[0, 'Не останавливать автоматически'],
+		 [1, '1 минута'], [5, '5 минут'], [10, '10 минут'],
+		 [15, '15 минут'], [30, '30 минут'], [60, '60 минут']].forEach(function(o) {
+			var opt = E('option', { value: o[0] }, o[1]);
+			opt.selected = parseInt(s.socks_idle_minutes, 10) === o[0];
+			socksIdle.appendChild(opt);
+		});
+		socksBox.appendChild(f('Автоостановка после простоя', socksIdle));
+		socksBox.appendChild(E('div', { 'class': 'text-muted',
+			style: 'font-size:12px;margin:-5px 0 8px' },
+			'Отсчёт начинается при запуске и сбрасывается после каждой проверки через эту панель.'));
+		var socksListenWarn = E('div', {
+			style: 'display:none;color:#e05a5a;font-size:12px;margin:-4px 0 8px 230px'
+		}, 'Внимание: 0.0.0.0 открывает SOCKS5 без пароля для всех устройств в локальной сети.');
+		socksBox.appendChild(socksListenWarn);
+
+		var socksUrlSel = E('select', { name: 'socks_url_preset', style: 'width:320px;max-width:100%' });
+		var knownUrls = SOCKS_URLS.map(function(u) { return u[0]; });
+		SOCKS_URLS.forEach(function(u) {
+			var opt = E('option', { value: u[0] }, u[1]);
+			if ((s.socks_url || SOCKS_DEFAULT_URL) === u[0]) opt.selected = true;
+			socksUrlSel.appendChild(opt);
+		});
+		var customSel = E('option', { value: 'custom' }, 'Свой URL...');
+		if (s.socks_url && knownUrls.indexOf(s.socks_url) < 0) customSel.selected = true;
+		socksUrlSel.appendChild(customSel);
+		var socksUrl = E('input', {
+			type: 'text', name: 'socks_url', value: s.socks_url || SOCKS_DEFAULT_URL,
+			placeholder: 'https://...', style: 'width:320px;max-width:100%'
+		});
+		var socksUrlRow = E('span', {});
+		socksUrlRow.appendChild(socksUrlSel);
+		socksUrlRow.appendChild(document.createTextNode(' '));
+		socksUrlRow.appendChild(socksUrl);
+		socksBox.appendChild(f('Тестовый URL', socksUrlRow));
+		socksUrlSel.addEventListener('change', function() {
+			if (this.value !== 'custom') socksUrl.value = this.value;
+			self.persist();
+		});
+		socksListen.addEventListener('change', function() {
+			socksListenWarn.style.display = this.value === '0.0.0.0' ? '' : 'none';
+		});
+		socksListenWarn.style.display = socksListen.value === '0.0.0.0' ? '' : 'none';
+
+		var socksRow = E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:center' });
+		var socksStartBtn = E('button', { 'class': 'btn cbi-button cbi-button-apply' }, 'Запустить SOCKS5');
+		var socksStopBtn = E('button', { 'class': 'btn cbi-button cbi-button-reset' }, 'Остановить');
+		var socksTestBtn = E('button', { 'class': 'btn cbi-button' }, 'Проверить через прокси');
+		var socksSuiteBtn = E('button', { 'class': 'btn cbi-button',
+			title: 'YouTube, Telegram, Cloudflare trace и скорость 1 МБ' }, 'Проверить набор');
+		socksRow.appendChild(socksStartBtn);
+		socksRow.appendChild(socksStopBtn);
+		socksRow.appendChild(socksTestBtn);
+		socksRow.appendChild(socksSuiteBtn);
+		socksBox.appendChild(socksRow);
+
+		var socksStatusEl = E('div', { style: 'margin-top:8px;font-size:13px' }, 'SOCKS5 не запущен.');
+		var socksCmdRow = E('div', { style: 'display:none;margin-top:6px;align-items:center;gap:8px;flex-wrap:wrap' });
+		var socksCmdEl = E('code', { style: 'font-size:12px' }, '');
+		var socksCopyBtn = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px;padding:1px 6px' }, 'Копировать');
+		socksCmdRow.appendChild(socksCmdEl);
+		socksCmdRow.appendChild(socksCopyBtn);
+		socksBox.appendChild(socksStatusEl);
+		socksBox.appendChild(socksCmdRow);
+		var socksOutEl = E('div', { 'class': 'rrws-socks-report' });
+		socksBox.appendChild(socksOutEl);
+
+		this.socksEpSel = socksEpSel;
+		this.socksEpManual = socksEpManual;
+		this.socksPort = socksPort;
+		this.socksListen = socksListen;
+		this.socksIdle = socksIdle;
+		this.socksUrlSel = socksUrlSel;
+		this.socksUrl = socksUrl;
+		this.socksStartBtn = socksStartBtn;
+		this.socksStopBtn = socksStopBtn;
+		this.socksTestBtn = socksTestBtn;
+		this.socksSuiteBtn = socksSuiteBtn;
+		this.socksStatusEl = socksStatusEl;
+		this.socksCmdRow = socksCmdRow;
+		this.socksCmdEl = socksCmdEl;
+		this.socksOutEl = socksOutEl;
+		this.socksBoxEl = socksBox;
+		this.socksTitleEl = socksTitle;
+		this.socksEndpoints = [];
+		this.socksHasResults = false;
+		this.socksStatus = { running: false };
+		this.socksPollFn = null;
+
+		socksStartBtn.addEventListener('click', function() { self.startSocks(); });
+		socksStopBtn.addEventListener('click', function() { self.stopSocks(); });
+		socksTestBtn.addEventListener('click', function() { self.testSocks(); });
+		socksSuiteBtn.addEventListener('click', function() { self.runSocksSuite(); });
+		socksCopyBtn.addEventListener('click', function() { copyText(socksCmdEl.textContent, socksCopyBtn); });
+		[socksEpSel, socksEpManual, socksPort, socksListen, socksIdle, socksUrl].forEach(function(inp) {
+			inp.addEventListener('change', function() { self.syncSocksUi(); });
+			inp.addEventListener('input', function() { self.syncSocksUi(); });
+		});
+		sec.appendChild(socksBox);
+		sec.appendChild(btnRow);
+		sec.appendChild(bar);
+		sec.appendChild(statusLine);
+		sec.appendChild(liveBox);
 
 		// --- results ------------------------------------------------------
 		var resBox = E('div', { id: 'rrws-results' });
@@ -847,8 +1229,10 @@ return view.extend({
 			// Editing a field owned by a scan type turns it into a custom run,
 			// so the stored preset cannot claim settings it no longer describes.
 			if (t.name === 'sample' || t.name === 'tun_ping' ||
-			    t.name === 'tun_ping_count' || t.name === 'full')
+			    t.name === 'tun_ping_count' || t.name === 'full') {
 				self.scanPreset = 'custom';
+				paintPreset();
+			}
 			self.persist();
 		});
 		sec.addEventListener('blur', function(ev) {
@@ -858,6 +1242,8 @@ return view.extend({
 
 		paintPreset();
 		syncTpUi();
+		syncFilterUi();
+		updateActions();
 		return sec;
 	},
 
@@ -937,8 +1323,10 @@ return view.extend({
 							self.masqueProto = data.sni.protocol === 'masque-h2' ? 'masque-h2' : 'masque';
 							if (protoInput) protoInput.value = self.masqueProto;
 							callSaveSettings({ masque_sni: data.sni.sni || '', masque_proto: self.masqueProto });
+							var protoLabel = data.sni.protocol === 'masque-h2'
+								? 'masque-h2, TCP/H2' : 'masque, QUIC/H3';
 							ui.addNotification(null, E('p', {}, 'MASQUE SNI: ' + data.sni.sni + ' (' +
-								data.sni.protocol + '). Параметр сохранён.'), 'info');
+								protoLabel + '). Параметр сохранён.'), 'info');
 						})();
 					// A successful search already has a short notification above.
 					// Dumping the whole engine log as a second popup added nothing
@@ -991,6 +1379,10 @@ return view.extend({
 			best_by: g('best_by') || 'ping',
 			sweep_ports: g('sweep_ports') || '',
 			ping_target: g('ping_target') || '',
+			socks_port: parseInt(g('socks_port'), 10) || 1080,
+			socks_listen: g('socks_listen') || '127.0.0.1',
+			socks_url: g('socks_url') || SOCKS_DEFAULT_URL,
+			socks_idle_minutes: parseInt(g('socks_idle_minutes'), 10) || 0,
 			awg31_padding: g('awg31_padding') || '',
 			awg31_rekey_after: g('awg31_rekey_after') || '',
 			awg31_rekey_timeout: g('awg31_rekey_timeout') || '',
@@ -1006,6 +1398,7 @@ return view.extend({
 			full: c('full'), ipv6: c('ipv6'),
 			// An explicit switch, or the ranking choice that requires it.
 			speed: c('speed') || (g('best_by') || 'ping') === 'speed',
+			speed_all: c('speed_all') && (c('speed') || (g('best_by') || 'ping') === 'speed'),
 			exclude_nodes: checkListValues(dropdowns.excludeNodes),
 			include_nodes: checkListValues(dropdowns.includeNodes),
 			include_countries: countries('include_countries'),
@@ -1018,6 +1411,24 @@ return view.extend({
 		// when the dropdown widgets were never registered at all.
 		if (window.console && (!dropdowns.excludeNodes || !dropdowns.includeNodes))
 			console.warn('rrws: saving before the node widgets were created', payload);
+
+		// Keep exactly one I1 mode, in the same priority as build_scan_args:
+		// explicit i1 > auto_i1 > gen_i1 > engine default. Disabled inputs still
+		// hold their old value, so without this a hidden stale i1 would override
+		// the mode the form shows (and leak into find-junk).
+		var customI1 = payload.i1;
+		if (customI1) { payload.auto_i1 = false; payload.gen_i1 = ''; }
+		else if (payload.auto_i1) { payload.gen_i1 = ''; }
+		else if (payload.gen_i1) { payload.auto_i1 = false; }
+		payload.i1_sni = payload.gen_i1 ? payload.i1_sni : '';
+
+		if (self.toolsHintEl) {
+			var junkI1 = payload.i1 ? 'свой I1' : 'встроенные профили I1';
+			var sniTransport = payload.masque_proto === 'masque-h2'
+				? 'masque-h2 (TCP/H2)' : 'masque (QUIC/H3)';
+			self.toolsHintEl.textContent = 'find-junk: ' + junkI1 +
+				'; find-sni: ' + sniTransport + '.';
+		}
 		return callSaveSettings(payload);
 	},
 
@@ -1035,8 +1446,203 @@ return view.extend({
 		}
 	},
 
+	// Only stable working rows from the last scan appear in the picker, with
+	// their ping and measured speed (when -speed ran) right in the label.
+	refreshSocksEndpoints: function(res) {
+		if (!this.socksEpSel) return;
+		var all = (res && res.endpoints) || [];
+		var list = [];
+		all.forEach(function(r) {
+			if (r.probed && !r.torn && r.endpoint) list.push(r);
+		});
+		var key = list.map(function(r) {
+			return r.endpoint + ':' + (r.ping_ms || '') + ':' +
+				(r.speed_measured ? (r.speed_mbps || 0).toFixed(1) : '');
+		}).join(',');
+		if (this.socksEpKey === key) { this.syncSocksUi(); return; }
+		this.socksEpKey = key;
+		this.socksEndpoints = list;
+		this.socksHasResults = list.length > 0;
+		var prev = this.socksEpSel.value;
+		while (this.socksEpSel.firstChild) this.socksEpSel.removeChild(this.socksEpSel.firstChild);
+		this.socksEpSel.appendChild(E('option', { value: '' },
+			this.socksHasResults ? '— выберите рабочий туннель —' : '— нет результатов поиска —'));
+		list.forEach(function(r) {
+			var label = r.endpoint +
+				(r.node ? ' · ' + r.node : '') +
+				(r.ping_ms ? ' · ' + fmt.pingText(r.ping_ms) : '') +
+				(r.speed_measured ? ' · ' + (r.speed_mbps || 0).toFixed(1) + ' Мбит/с' : '');
+			this.socksEpSel.appendChild(E('option', { value: r.endpoint }, label));
+		}, this);
+		this.socksEpSel.value = list.some(function(r) { return r.endpoint === prev; })
+			? prev : (list.length ? list[0].endpoint : '');
+		this.syncSocksUi();
+	},
+
+	socksEndpoint: function() {
+		var manual = this.socksEpManual ? this.socksEpManual.value.trim() : '';
+		return manual || (this.socksEpSel ? this.socksEpSel.value : '');
+	},
+
+	socksPortValue: function() {
+		var n = parseInt(this.socksPort ? this.socksPort.value : '1080', 10);
+		return (n >= 1 && n <= 65535) ? n : 0;
+	},
+
+	// One source of truth for which SOCKS controls are active: while the proxy
+	// runs, its endpoint/port/listen cannot be edited without restarting first.
+	syncSocksUi: function(st) {
+		if (!this.socksStartBtn) return;
+		if (st) this.socksStatus = st;
+		var cur = this.socksStatus || { running: false };
+		var running = !!cur.running;
+		// The section is inert until a search has produced stable working rows
+		// (from the final result or the live feed), except for stopping a proxy
+		// that is still running. An ongoing scan must NOT lock SOCKS5: testing a
+		// tunnel live is exactly what this section is for.
+		var noResults = !this.socksHasResults && !running;
+		var busy = !!(this.stopToolBtn && !this.stopToolBtn.disabled);
+		var port = this.socksPortValue();
+		var ep = this.socksEndpoint();
+		this.socksTitleEl.textContent = 'SOCKS5-прокси (тест туннеля)' +
+			(noResults ? ' — нет результатов поиска' : '');
+		this.socksStartBtn.disabled = running || busy || noResults || !ep || !port;
+		this.socksStopBtn.disabled = !running;
+		this.socksTestBtn.disabled = !running || !!this.socksTesting || !!this.socksSuiteRunning;
+		if (this.socksSuiteBtn)
+			this.socksSuiteBtn.disabled = !running || !!this.socksTesting || !!this.socksSuiteRunning;
+		[this.socksEpSel, this.socksEpManual, this.socksPort, this.socksListen, this.socksIdle].forEach(function(inp) {
+			if (inp) inp.disabled = running || busy || noResults;
+		});
+		if (running) {
+			var listen = cur.listen || '127.0.0.1';
+			var p = cur.port || port;
+			var remaining = parseInt(cur.remaining_seconds, 10) || 0;
+			var idleText = parseInt(cur.idle_minutes, 10) > 0
+				? ' · автостоп через ' + Math.floor(remaining / 60) + ':' +
+					('0' + (remaining % 60)).slice(-2)
+				: ' · автостоп выключен';
+			this.socksStatusEl.textContent = 'Активен: socks5h://' + listen + ':' + p +
+				' → ' + (cur.endpoint || ep) + ' (' + (cur.proto || '') + ')' + idleText;
+			this.socksCmdEl.textContent = 'curl --socks5h ' + listen + ':' + p + ' ' +
+				(this.socksUrl ? this.socksUrl.value.trim() : SOCKS_DEFAULT_URL);
+			this.socksCmdRow.style.display = 'flex';
+		} else {
+			this.socksStatusEl.textContent = noResults
+				? 'SOCKS5 не запущен: сначала найдите рабочие туннели.'
+				: 'SOCKS5 не запущен.';
+			this.socksCmdRow.style.display = 'none';
+		}
+	},
+
+	pollSocksStatus: function() {
+		var self = this;
+		if (this.socksPollFn) { L.Poll.remove(this.socksPollFn); this.socksPollFn = null; }
+		var tick = function() {
+			return callSocksStatus().then(function(st) {
+				self.syncSocksUi(st);
+				if (!st || !st.running) {
+					L.Poll.remove(tick);
+					if (self.socksPollFn === tick) self.socksPollFn = null;
+				}
+			}, function() {});
+		};
+		this.socksPollFn = tick;
+		L.Poll.add(2, tick);
+	},
+
+	startSocks: function() {
+		var self = this;
+		var ep = this.socksEndpoint(), port = this.socksPortValue();
+		if (!ep || !port) return;
+		this.socksStartBtn.disabled = true;
+		// Refresh conf_base so the obfuscation matches the settings the scan
+		// saved, even if this page was opened before those settings changed.
+		this.collectAndSave().then(function() { return self.refreshConf(); }).then(function() {
+			var args = fmt.socksArgs(ep, port, self.socksListen.value);
+			return callStartSocks(args).then(function(r) {
+				if (r && r.error) {
+					ui.addNotification(null, E('p', {}, 'SOCKS5: ' + r.error), 'error');
+					self.syncSocksUi({ running: false });
+					return;
+				}
+				self.syncSocksUi({
+					running: true, endpoint: ep, proto: args.proto,
+					port: port, listen: args.listen, pid: '', log: ''
+				});
+				self.pollSocksStatus();
+			}, function(e) {
+				ui.addNotification(null, E('p', {}, 'SOCKS5: ' + (e && e.message ? e.message : e)), 'error');
+				self.syncSocksUi({ running: false });
+			});
+		}, function(e) {
+			ui.addNotification(null, E('p', {}, 'SOCKS5: ' + e.message), 'error');
+			self.syncSocksUi({ running: false });
+		});
+	},
+
+	stopSocks: function() {
+		var self = this;
+		callStopSocks().then(function() {
+			if (self.socksPollFn) { L.Poll.remove(self.socksPollFn); self.socksPollFn = null; }
+			self.syncSocksUi({ running: false });
+		}, function(e) {
+			ui.addNotification(null, E('p', {}, 'SOCKS5: ' + e.message), 'error');
+		});
+	},
+
+	testSocks: function() {
+		var self = this;
+		var url = this.socksUrl ? this.socksUrl.value.trim() : '';
+		if (!url) return;
+		this.socksTesting = true;
+		this.syncSocksUi();
+		socksReport.showPending(this.socksOutEl, url);
+		callSocksTest(url).then(function(r) {
+			self.socksTesting = false;
+			self.syncSocksUi();
+			if (r && r.error) socksReport.showError(self.socksOutEl, r.error);
+			else socksReport.single(self.socksOutEl, r, url);
+		}, function(e) {
+			self.socksTesting = false;
+			self.syncSocksUi();
+			socksReport.showError(self.socksOutEl, e.message);
+		});
+	},
+
+	// One click for the checks that matter most: exit/geo, real throughput,
+	// YouTube and Telegram. Each URL is a separate bounded RPC so a slow site
+	// cannot eat the whole rpcd timeout.
+	runSocksSuite: function() {
+		var self = this;
+		this.socksSuiteRunning = true;
+		this.syncSocksUi();
+		socksReport.showPending(this.socksOutEl, 'комплексная проверка: ' + SOCKS_SUITE.length + ' теста');
+		var items = [];
+		var chain = Promise.resolve();
+		SOCKS_SUITE.forEach(function(url) {
+			chain = chain.then(function() {
+				return callSocksTest(url).then(function(r) {
+					items.push({ url: url, r: r });
+					socksReport.suite(self.socksOutEl, items);
+				}, function(e) {
+					items.push({ url: url, r: { error: e.message } });
+					socksReport.suite(self.socksOutEl, items);
+				});
+			});
+		});
+		chain.then(function() {
+			self.socksSuiteRunning = false;
+			self.syncSocksUi();
+		});
+	},
+
 	resumeScan: function() {
 		var self = this;
+		callSocksStatus().then(function(st) {
+			self.syncSocksUi(st);
+			if (st && st.running) self.pollSocksStatus();
+		});
 		callScanStatus().then(function(st) {
 			if (st && st.running) {
 				if (self.startBtn) self.startBtn.disabled = true;
@@ -1081,6 +1687,7 @@ return view.extend({
 			return callScanStatus().then(function(st) {
 				if (!st) return;
 				self.showStatus(st);
+				if (st.running) self.showLive(st.live || []);
 
 				if (st.running) sawRunning = true;
 
@@ -1089,6 +1696,7 @@ return view.extend({
 
 				L.Poll.remove(tick);
 				if (self.scanPollFn === tick) self.scanPollFn = null;
+				self.showLive([]);
 				if (self.startBtn) self.startBtn.disabled = false;
 				if (self.stopBtn) self.stopBtn.disabled = true;
 				self.refreshConf().then(function() {
@@ -1098,6 +1706,35 @@ return view.extend({
 		};
 		this.scanPollFn = tick;
 		L.Poll.add(tick, 2);
+	},
+
+	// Live feed of working tunnels from the engine's -live JSONL file. Shows the
+	// newest 20 first so a new tunnel is visible immediately without growing the
+	// DOM on a full-pool scan.
+	showLive: function(list) {
+		if (!this.liveBoxEl || !this.liveListEl) return;
+		while (this.liveListEl.firstChild) this.liveListEl.removeChild(this.liveListEl.firstChild);
+		if (!list || !list.length) {
+			this.liveBoxEl.style.display = 'none';
+			if (this.socksHasResults) this.refreshSocksEndpoints(null);
+			return;
+		}
+		// The live rows are stable working tunnels, so let the SOCKS5 picker use
+		// them immediately instead of waiting for the final result file.
+		this.refreshSocksEndpoints({ endpoints: list });
+		this.liveBoxEl.style.display = '';
+		var shown = list.slice(-20).reverse();
+		shown.forEach(function(e) {
+			var line = E('div', {
+				style: 'padding:2px 0;border-bottom:1px solid rgba(128,128,128,.2);display:flex;gap:8px;align-items:center;flex-wrap:wrap'
+			});
+			line.appendChild(E('code', {}, e.endpoint));
+			line.appendChild(E('span', { style: 'color:' + fmt.NODE_COLOR },
+				(e.node || '?') + (e.country ? ' / ' + e.country : '')));
+			line.appendChild(document.createTextNode(fmt.pingText(e.ping_ms)));
+			line.appendChild(fmt.tgBadge(e));
+			this.liveListEl.appendChild(line);
+		}, this);
 	},
 
 	showStatus: function(st) {
@@ -1149,7 +1786,9 @@ return view.extend({
 	renderResults: function(res) {
 		// Rendering lives in view/rrws/results.js; this delegates with the view
 		// itself so the module can reach the container and re-render.
-		return resultsView.renderResults(this, res);
+		var out = resultsView.renderResults(this, res);
+		this.refreshSocksEndpoints(res);
+		return out;
 	},
 
 	renderLog: function() {

@@ -164,6 +164,15 @@ func bestNote(ping bool) string {
 	return "lowest ping to the endpoint"
 }
 
+// Rank by what the console shows, so the pick never differs from the smallest
+// RTT printed on screen; sub-millisecond pings keep 10us precision.
+func shownLatency(d time.Duration) time.Duration {
+	if d < time.Millisecond {
+		return d.Round(subMsPrecision)
+	}
+	return d.Truncate(time.Millisecond)
+}
+
 func latencyStr(d time.Duration) string {
 	if d <= 0 {
 		return "?"
@@ -282,6 +291,8 @@ var bestKeys = []string{bestKeyPing, bestKeySpeed}
 
 var bestBy = bestKeyPing
 
+const subMsPrecision = 10 * time.Microsecond
+
 // tgSort ranks Telegram-capable results by Telegram RTT when Telegram probing
 // is requested; for -tg-only the additional filter is applied separately.
 var tgSort bool
@@ -301,8 +312,11 @@ func lessByLossRTT(a, b endpointResult) bool {
 	if a.loss != b.loss {
 		return a.loss < b.loss
 	}
-	if a.sortPing() != b.sortPing() {
-		return lessDur(a.sortPing(), b.sortPing())
+	if pa, pb := shownLatency(a.sortPing()), shownLatency(b.sortPing()); pa != pb {
+		return lessDur(pa, pb)
+	}
+	if a.measured && b.measured && a.epPing != b.epPing {
+		return lessDur(a.epPing, b.epPing)
 	}
 	return a.endpoint < b.endpoint
 }
@@ -688,6 +702,27 @@ func speedTargets(results []endpointResult) []endpointResult {
 	}
 	sort.Slice(out, func(i, j int) bool { return lessByLossRTT(out[i], out[j]) })
 	return out
+}
+
+// speedMeasureTargets chooses what -speed tests. By default that is the table
+// picks (one per pool/node); -speed-all widens it to every stable working
+// endpoint, matching the rows the LuCI results view shows.
+func speedMeasureTargets(results []endpointResult, speedTop int, speedAll bool) []endpointResult {
+	var picks []endpointResult
+	if speedAll {
+		for _, r := range results {
+			if r.working() {
+				picks = append(picks, r)
+			}
+		}
+		sort.Slice(picks, func(i, j int) bool { return lessByLossRTT(picks[i], picks[j]) })
+	} else {
+		picks = speedTargets(results)
+	}
+	if speedTop > 0 && len(picks) > speedTop {
+		picks = picks[:speedTop]
+	}
+	return picks
 }
 
 func writeNodePicks(w io.Writer, working []endpointResult, ping, speed bool) {

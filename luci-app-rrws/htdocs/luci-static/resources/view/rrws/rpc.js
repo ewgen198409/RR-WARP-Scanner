@@ -150,6 +150,12 @@ var callToolStatus    = declare({ object: 'luci.rrws', method: 'toolStatus', par
 var callToolResult    = declare({ object: 'luci.rrws', method: 'toolResult', params: {}, reject: false });
 var callRenderConfig  = function(args) { return ubusCall('luci.rrws', 'renderConfig', args); };
 var callStopTool      = declare({ object: 'luci.rrws', method: 'stopTool', params: {}, reject: false });
+var callSocksStatus   = declare({ object: 'luci.rrws', method: 'socksStatus', params: {}, reject: false });
+// These go through the direct /ubus/ path (no client-side XHR timeout): starting
+// a tunnel and running an 8s test request can both outlast rpc.declare's default.
+var callStartSocks    = function(args) { return ubusCall('luci.rrws', 'startSocks', args); };
+var callStopSocks     = function() { return ubusCall('luci.rrws', 'stopSocks', {}); };
+var callSocksTest     = function(url) { return ubusCall('luci.rrws', 'socksTest', { url: url || '' }); };
 
 return baseclass.extend({
 	declare: declare,
@@ -175,5 +181,9 @@ return baseclass.extend({
 	callToolStatus: callToolStatus,
 	callToolResult: callToolResult,
 	callRenderConfig: callRenderConfig,
-	callStopTool: callStopTool
+	callStopTool: callStopTool,
+	callSocksStatus: callSocksStatus,
+	callStartSocks: callStartSocks,
+	callStopSocks: callStopSocks,
+	callSocksTest: callSocksTest
 });

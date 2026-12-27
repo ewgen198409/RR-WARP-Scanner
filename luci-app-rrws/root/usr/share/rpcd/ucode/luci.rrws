@@ -21,6 +21,7 @@ const RESULT_SAVED = '/etc/rrws-last-result.json'; // survives reboot
 // State lives in a directory of its own. The name deliberately differs from the
 const RUNDIR = '/tmp/rrws-state';
 const PROGRESS = RUNDIR + '/progress';
+const LIVE = RUNDIR + '/live.jsonl';    // one JSON line per working tunnel
 const PIDFILE = RUNDIR + '/pid';
 // Registration owns its own pidfile: sharing PIDFILE with a scan made one
 // operation's stop/status code kill or report the other one.
@@ -32,6 +33,9 @@ const TOOL_KIND = RUNDIR + '/tool-kind';
 const TOOL_RESULT = RUNDIR + '/tool-result.json';
 const TOOL_LOG = RUNDIR + '/tool.log';
 const SOCKS_PID = RUNDIR + '/socks.pid';
+const SOCKS_STATE = RUNDIR + '/socks.active';
+const SOCKS_LOG = RUNDIR + '/socks.log';
+const SOCKS_ACTIVITY = RUNDIR + '/socks.activity';
 const CONFIG_OUT = RUNDIR + '/config.out';
 const CONFIG_ERR = RUNDIR + '/config.err';
 const REG_LOG = RUNDIR + '/register.log';
@@ -87,19 +91,23 @@ const DEFAULTS = {
 	jobs: 10,
 	sample: 5,
 	proto: 'awg31',
-	awg31_padding: '',
-	awg31_rekey_after: '',
-	awg31_rekey_timeout: '',
-	awg31_reject_after: '',
-	awg31_keepalive_timeout: '',
-	awg31_max_handshakes: '',
+	// Explicit amneziawg-go/v3 defaults (engine/warp.go awg31Ranges).
+	awg31_padding: '16-128',
+	awg31_rekey_after: '120',
+	awg31_rekey_timeout: '5',
+	awg31_reject_after: '180',
+	awg31_keepalive_timeout: '10',
+	awg31_max_handshakes: '18',
 	auto_i1: 1, masque_sni: '', masque_attempts: 3,
 	masque_proto: 'masque',
 	awg31_disable_cookies: 0, awg31_random_trailers: 1,
 	// The engine's tunnel MTU is 1280 (1220 when nested), and config exports
 	// already fall back to 1280; 0 remains a deliberate "leave MTU out" value.
 	mtu: 1280, dns: '', best_by: 'ping', sweep_ports: '',
-	ping_target: '', custom_target: '',
+	ping_target: '1.1.1.1', custom_target: '',
+	socks_port: 1080, socks_listen: '127.0.0.1',
+	socks_url: 'https://speed.cloudflare.com/meta',
+	socks_idle_minutes: 10,
 	tg: 0,
 	// Standard starts without the in-tunnel echo burst, as in Android.
 	tun_ping: 0,
@@ -120,6 +128,7 @@ const DEFAULTS = {
 	full: 0,
 	ipv6: 0,
 	speed: 0,
+	speed_all: 0,
 };
 
 // ---------------------------------------------------------------- helpers --
@@ -150,6 +159,18 @@ function clamp(n, lo, hi) {
 	if (n < lo) return lo;
 	if (n > hi) return hi;
 	return n;
+}
+
+// SOCKS5 listens on IPv4 only (127.0.0.1, 0.0.0.0 or a specific LAN address).
+function valid_listen(s) {
+	const parts = split(s, '.');
+	if (length(parts) != 4) return false;
+	for (let i = 0; i < 4; i++) {
+		if (!match(parts[i], /^[0-9]+$/)) return false;
+		const n = int(parts[i]);
+		if (n < 0 || n > 255) return false;
+	}
+	return true;
 }
 
 // rpcd file-exec loses empty argv entries, so nothing empty is ever passed.
@@ -250,6 +271,25 @@ function live_result() {
 		try { st = stat(RESULT_SAVED); } catch (e) {}
 	}
 	return { d: d, src: RESULT_SAVED, st: st, saved: true };
+}
+
+// Tail of the engine's -live JSONL feed, for the live tunnel list while a scan
+// runs. Bounded so a full-pool scan cannot grow a ubus reply without limit.
+function live_endpoints() {
+	const raw = read_file(LIVE);
+	if (!raw || !length(trim(raw))) return [];
+	const lines = split(raw, '\n');
+	const from = max(0, length(lines) - 40);
+	const out = [];
+	for (let i = from; i < length(lines); i++) {
+		const line = trim(lines[i]);
+		if (!length(line)) continue;
+		try {
+			const e = json(line);
+			if (e && type(e) == 'object') push(out, e);
+		} catch (err) {}
+	}
+	return out;
 }
 
 // ---------------------------------------------------------------- account ---
@@ -353,16 +393,27 @@ function get_settings() {
 	const keys = ['preset', 'timeout', 'jobs', 'sample', 'proto', 'tg',
 		'tun_ping', 'tun_ping_count',
 		'port', 'jc', 'jmin', 'jmax', 'gen_i1', 'i1', 'i1_sni',
-		'full', 'ipv6', 'speed', 'awg31_padding', 'awg31_rekey_after',
+		'full', 'ipv6', 'speed', 'speed_all', 'awg31_padding', 'awg31_rekey_after',
 		'awg31_rekey_timeout', 'awg31_reject_after', 'awg31_keepalive_timeout',
 	'awg31_max_handshakes', 'auto_i1', 'masque_sni', 'masque_attempts',
 	'mtu', 'dns', 'best_by', 'sweep_ports', 'ping_target', 'custom_target',
+	'socks_port', 'socks_listen', 'socks_url',
+	'socks_idle_minutes',
 	'exclude_nodes', 'include_nodes',
 		'include_countries', 'exclude_countries', 'masque_proto', 'awg31_disable_cookies',
 		'awg31_random_trailers'];
 	for (let i = 0; i < length(keys); i++) {
 		const k = keys[i];
 		out[k] = (s[k] != null) ? s[k] : DEFAULTS[k];
+	}
+	// Settings saved before these defaults became explicit kept '' in these
+	// fields. An empty value there means "engine default", so report the real
+	// number instead of an empty string (build_scan_args and confBase use it).
+	const defaultBacked = ['awg31_padding', 'awg31_rekey_after', 'awg31_rekey_timeout',
+		'awg31_reject_after', 'awg31_keepalive_timeout', 'awg31_max_handshakes', 'ping_target'];
+	for (let i = 0; i < length(defaultBacked); i++) {
+		const k = defaultBacked[i];
+		if (out[k] === '') out[k] = DEFAULTS[k];
 	}
 	out.subnets = SUBNETS;
 	// Node/country pick-list for the UI. The engine learns the colo (IATA) from
@@ -431,12 +482,12 @@ function conf_base() {
 		// about. The engine records what it tested; fall back to the form for
 		// results written before that field existed.
 		masque_sni: rc.masque_sni ? rc.masque_sni : (s.masque_sni || ''),
-		awg31_padding: is_awg31 ? pick(rc.awg31_padding, s.awg31_padding, '16-128') : '',
-		awg31_rekey_after: is_awg31 ? pick(rc.awg31_rekey_after, s.awg31_rekey_after, '') : '',
-		awg31_rekey_timeout: is_awg31 ? pick(rc.awg31_rekey_timeout, s.awg31_rekey_timeout, '') : '',
-		awg31_reject_after: is_awg31 ? pick(rc.awg31_reject_after, s.awg31_reject_after, '') : '',
-		awg31_keepalive_timeout: is_awg31 ? pick(rc.awg31_keepalive_timeout, s.awg31_keepalive_timeout, '') : '',
-		awg31_max_handshakes: is_awg31 ? pick(rc.awg31_max_handshakes, s.awg31_max_handshakes, '') : '',
+		awg31_padding: is_awg31 ? pick(rc.awg31_padding, s.awg31_padding, DEFAULTS.awg31_padding) : '',
+		awg31_rekey_after: is_awg31 ? pick(rc.awg31_rekey_after, s.awg31_rekey_after, DEFAULTS.awg31_rekey_after) : '',
+		awg31_rekey_timeout: is_awg31 ? pick(rc.awg31_rekey_timeout, s.awg31_rekey_timeout, DEFAULTS.awg31_rekey_timeout) : '',
+		awg31_reject_after: is_awg31 ? pick(rc.awg31_reject_after, s.awg31_reject_after, DEFAULTS.awg31_reject_after) : '',
+		awg31_keepalive_timeout: is_awg31 ? pick(rc.awg31_keepalive_timeout, s.awg31_keepalive_timeout, DEFAULTS.awg31_keepalive_timeout) : '',
+		awg31_max_handshakes: is_awg31 ? pick(rc.awg31_max_handshakes, s.awg31_max_handshakes, DEFAULTS.awg31_max_handshakes) : '',
 		// The scan result wins when it recorded a value; otherwise fall back to
 		// the saved form, just like the six numeric AWG 3.1 fields above.
 		disable_cookies: is_awg31 ? ((rc.disable_cookies != null)
@@ -499,6 +550,7 @@ if (a.timeout != null) merged.timeout = clamp(to_int(a.timeout, DEFAULTS.timeout
 if (a.full != null) merged.full = a.full ? 1 : 0;
 	if (a.ipv6 != null) merged.ipv6 = a.ipv6 ? 1 : 0;
 	if (a.speed != null) merged.speed = a.speed ? 1 : 0;
+	if (a.speed_all != null) merged.speed_all = a.speed_all ? 1 : 0;
 if (a.jc != null) merged.jc = clamp(to_int(a.jc, 6), 1, 128);
 	if (a.jmin != null) merged.jmin = clamp(to_int(a.jmin, 10), 1, 1280);
 	if (a.jmax != null) merged.jmax = clamp(to_int(a.jmax, 50), 1, 1280);
@@ -533,6 +585,12 @@ if (a.jc != null) merged.jc = clamp(to_int(a.jc, 6), 1, 128);
 	if (a.sweep_ports != null) merged.sweep_ports = trim_or(a.sweep_ports, '');
 	if (a.ping_target != null) merged.ping_target = trim_or(a.ping_target, '');
 	if (a.custom_target != null) merged.custom_target = trim_or(a.custom_target, '');
+	if (a.socks_port != null) merged.socks_port = clamp(to_int(a.socks_port, 1080), 1, 65535);
+	if (a.socks_listen != null) merged.socks_listen = valid_listen(trim_or(a.socks_listen, '127.0.0.1'))
+		? trim_or(a.socks_listen, '127.0.0.1') : '127.0.0.1';
+	if (a.socks_url != null) merged.socks_url = trim_or(a.socks_url, DEFAULTS.socks_url);
+	if (a.socks_idle_minutes != null)
+		merged.socks_idle_minutes = clamp(to_int(a.socks_idle_minutes, DEFAULTS.socks_idle_minutes), 0, 120);
 	const awg31keys = ['awg31_padding', 'awg31_rekey_after', 'awg31_rekey_timeout',
 	                   'awg31_reject_after', 'awg31_keepalive_timeout', 'awg31_max_handshakes'];
 	for (let i = 0; i < length(awg31keys); i++) {
@@ -557,6 +615,7 @@ if (a.exclude_nodes != null) merged.exclude_nodes = a.exclude_nodes;
 		',"full":' + merged.full +
 		',"ipv6":' + merged.ipv6 +
 		',"speed":' + merged.speed +
+		',"speed_all":' + (merged.speed_all ? 1 : 0) +
 		',"jc":' + merged.jc +
 		',"jmin":' + merged.jmin +
 		',"jmax":' + merged.jmax +
@@ -573,6 +632,10 @@ if (a.exclude_nodes != null) merged.exclude_nodes = a.exclude_nodes;
 		',"sweep_ports":"' + json_escape(merged.sweep_ports || '') + '"' +
 		',"ping_target":"' + json_escape(merged.ping_target || '') + '"' +
 		',"custom_target":"' + json_escape(merged.custom_target || '') + '"' +
+		',"socks_port":' + (merged.socks_port || 1080) +
+		',"socks_listen":"' + json_escape(merged.socks_listen || '127.0.0.1') + '"' +
+		',"socks_url":"' + json_escape(merged.socks_url || DEFAULTS.socks_url) + '"' +
+		',"socks_idle_minutes":' + (merged.socks_idle_minutes ?? DEFAULTS.socks_idle_minutes) +
 		',"awg31_padding":"' + json_escape(merged.awg31_padding) + '"' +
 		',"awg31_rekey_after":"' + json_escape(merged.awg31_rekey_after) + '"' +
 		',"awg31_rekey_timeout":"' + json_escape(merged.awg31_rekey_timeout) + '"' +
@@ -618,6 +681,7 @@ function build_scan_args(s) {
 	push(args, '-a', ACCOUNT);
 	push(args, '--json');
 	push(args, '--progress', PROGRESS);
+	push(args, '--live', LIVE);
 
 	// The scan type owns these three fields, exactly like Android's resolver.
 	// A manually edited field is stored as preset "custom", so nothing is
@@ -666,18 +730,21 @@ function build_scan_args(s) {
 		if (s.masque_attempts) push(args, '--masque-attempts', '' + s.masque_attempts);
 	}
 	// Like Android: the explicit switch OR "best by speed" runs the test.
-	if (s.speed || s.best_by == 'speed') push(args, '--speed');
+	// -speed-all only widens it to every stable working tunnel when it runs.
+	if (s.speed || s.best_by == 'speed') {
+		push(args, '--speed');
+		if (s.speed_all) push(args, '--speed-all');
+	}
 
-	// Node/country filters have no meaning for MASQUE; Android rejects the
-	// combination before the engine sees it instead of failing at flag parse.
-	if (isMasque && (length(s.include_nodes) || length(s.include_countries) ||
-	                 length(s.exclude_nodes) || length(s.exclude_countries)))
-		return { error: 'node and country filters do not apply to MASQUE' };
-
-	if (length(s.include_nodes)) push(args, '--node', join_list(s.include_nodes, ','));
-	if (length(s.include_countries)) push(args, '--country', join_list(s.include_countries, ','));
-	if (length(s.exclude_countries)) push(args, '--exclude-country', join_list(s.exclude_countries, ','));
-	if (length(s.exclude_nodes)) push(args, '--exclude-node', join_list(s.exclude_nodes, ','));
+	// Node/country filters only work on the WG pools; MASQUE picks its own
+	// single edge node. Saved selections are kept for the next WG/AWG run,
+	// just not sent (the UI hides these controls for MASQUE).
+	if (!isMasque) {
+		if (length(s.include_nodes)) push(args, '--node', join_list(s.include_nodes, ','));
+		if (length(s.include_countries)) push(args, '--country', join_list(s.include_countries, ','));
+		if (length(s.exclude_countries)) push(args, '--exclude-country', join_list(s.exclude_countries, ','));
+		if (length(s.exclude_nodes)) push(args, '--exclude-node', join_list(s.exclude_nodes, ','));
+	}
 
 	// obfuscation
 	const awg = s.proto == 'awg' || s.proto == 'awg31';
@@ -782,19 +849,26 @@ function tool_socks(req) {
 	const a = req.args ?? {};
 	const proto = trim_or(a.proto, get_settings().proto);
 	const port = clamp(to_int(a.port, 1080), 1, 65535);
+	const listen = trim_or(a.listen, '127.0.0.1');
 	const endpoint = trim_or(a.endpoint, '');
 	if (!length(endpoint)) return { error: 'endpoint required' };
+	if (!valid_listen(listen)) return { error: 'invalid SOCKS5 listen address: ' + listen };
 
 	// The proxy has to use the obfuscation the endpoint was found with. Using
 	// the form's current values would test a different tunnel than the scan.
-	let args = ['socks', '-a', ACCOUNT, '-e', endpoint, '-P', '' + port, '-p', proto];
+	let args = ['socks', '-a', ACCOUNT, '-e', endpoint, '-l', listen, '-P', '' + port, '-p', proto];
 	if (substr(proto, 0, 6) == 'masque') {
 		if (a.masque_sni) push(args, '--masque-sni', a.masque_sni);
 		if (a.masque_attempts) push(args, '--masque-attempts', '' + a.masque_attempts);
 	} else {
 		const awg = proto == 'awg' || proto == 'awg31';
 		if (awg && a.i1) push(args, '--i1', a.i1);
-		else if (awg) push(args, '--i1', 'none');
+		else if (awg) {
+			// Reproduce the I1 the last scan actually passed, not a packet
+			// chosen from the current form or an empty init packet.
+			const scannedI1 = conf_base().i1;
+			push(args, '--i1', scannedI1 || 'none');
+		}
 		const junkKeys = ['jc', 'jmin', 'jmax'];
 		for (let i = 0; i < length(junkKeys); i++) {
 			const k = junkKeys[i];
@@ -817,10 +891,11 @@ function tool_socks(req) {
 	let cmd = BIN;
 	for (let i = 0; i < length(args); i++) cmd += ' ' + shellquote(args[i]);
 	ensure_rundir();
-	writefile(TOOL_LOG, '');
+	writefile(SOCKS_LOG, '');
 	try { unlink(SOCKS_PID); } catch (e) {}
+	try { unlink(SOCKS_STATE); } catch (e) {}
 	command('setsid sh -c ' + shellquote('echo $$ > ' + SOCKS_PID + '; exec ' + cmd) +
-		' >> ' + shellquote(TOOL_LOG) + ' 2>&1 < /dev/null &');
+		' >> ' + shellquote(SOCKS_LOG) + ' 2>&1 < /dev/null &');
 
 	// Same bounded wait as scan_start: "started" must not be reported before
 	// the pidfile exists, or the page will claim a proxy that never came up.
@@ -831,10 +906,35 @@ function tool_socks(req) {
 	}
 	const pid = trim(read_file(SOCKS_PID) ?? '');
 	const alive = length(pid) && file_exists('/proc/' + pid);
-	if (!alive)
-		return { error: 'SOCKS did not start - see logread | grep rrws and the operation log' };
-	rpclog('startSocks', proto + ' ' + endpoint + ' port ' + port);
-	return { started: true, port: port };
+	if (!alive) {
+		const tail = trim(read_file(SOCKS_LOG) ?? '');
+		const msg = length(tail) > 300 ? substr(tail, length(tail) - 300) : tail;
+		return { error: 'SOCKS did not start: ' + (length(msg) ? msg : 'see logread | grep rrws') };
+	}
+	writefile(SOCKS_STATE, '{"endpoint":"' + json_escape(endpoint) + '","proto":"' +
+		json_escape(proto) + '","port":' + port + ',"listen":"' + json_escape(listen) +
+		'","pid":' + pid + ',"idle_minutes":' + get_settings().socks_idle_minutes + '}');
+	const idleMinutes = get_settings().socks_idle_minutes;
+	if (idleMinutes > 0) {
+		writefile(SOCKS_ACTIVITY, command('date +%s'));
+		const watchdog = 'while [ -r ' + shellquote(SOCKS_PID) + ' ] && [ -r ' +
+			shellquote(SOCKS_ACTIVITY) + ' ]; do ' +
+			'p=$(cat ' + shellquote(SOCKS_PID) + ' 2>/dev/null); ' +
+			'a=$(cat ' + shellquote(SOCKS_ACTIVITY) + ' 2>/dev/null); ' +
+			'n=$(date +%s); ' +
+			'case "$p:$a:$n" in *[!0-9:]*) sleep 5; continue;; esac; ' +
+			'if [ "$p" = "' + pid + '" ] && [ "$((n-a))" -ge ' + (idleMinutes * 60) + ' ]; then ' +
+			'kill -TERM -- -' + pid + ' 2>/dev/null; ' +
+			'rm -f ' + shellquote(SOCKS_PID) + ' ' + shellquote(SOCKS_STATE) + ' ' +
+			shellquote(SOCKS_ACTIVITY) + '; logger -t rrws "SOCKS5 stopped after idle timeout"; exit; ' +
+			'fi; sleep 5; done';
+		command('setsid sh -c ' + shellquote(watchdog) + ' >/dev/null 2>&1 < /dev/null &');
+	} else {
+		try { unlink(SOCKS_ACTIVITY); } catch (e) {}
+	}
+	rpclog('startSocks', proto + ' ' + endpoint + ' ' + listen + ':' + port);
+	return { started: true, endpoint: endpoint, proto: proto, port: port, listen: listen,
+		idle_minutes: idleMinutes };
 }
 
 function stop_socks() {
@@ -845,8 +945,91 @@ function stop_socks() {
 		command('kill -TERM ' + pid + ' 2>/dev/null');
 	}
 	try { unlink(SOCKS_PID); } catch (e) {}
+	try { unlink(SOCKS_STATE); } catch (e) {}
+	try { unlink(SOCKS_ACTIVITY); } catch (e) {}
 	rpclog('stopSocks', 'pid=' + pid);
 	return { stopped: true };
+}
+
+function socks_status() {
+	const pid = trim(read_file(SOCKS_PID) ?? '');
+	const running = length(pid) && file_exists('/proc/' + pid);
+	const active = running ? (read_json_file(SOCKS_STATE) ?? {}) : {};
+	const idleMinutes = to_int(active.idle_minutes, 0);
+	const lastActivity = to_int(read_file(SOCKS_ACTIVITY), 0);
+	const now = to_int(command('date +%s'), 0);
+	const log = read_file(SOCKS_LOG) ?? '';
+	return {
+		running: running,
+		endpoint: active.endpoint ?? '',
+		proto: active.proto ?? '',
+		port: to_int(active.port, 1080),
+		listen: active.listen ?? '127.0.0.1',
+		pid: running ? pid : '',
+		idle_minutes: idleMinutes,
+		remaining_seconds: running && idleMinutes > 0 && lastActivity > 0
+			? max(0, idleMinutes * 60 - (now - lastActivity)) : 0,
+		log: length(log) > 4000 ? substr(log, length(log) - 4000) : log
+	};
+}
+
+// One bounded curl request through the running proxy, with the timing and
+// throughput numbers split into a machine-readable marker line. Only http(s)
+// URLs and IPv4 proxy addresses are accepted, both shellquoted before use.
+function socks_curl_one(url, proxy) {
+	const marker = '__RRWS_STATS__';
+	const fmt = '\\n' + marker +
+		' %{http_code} %{size_download} %{time_namelookup} %{time_connect} %{time_starttransfer} %{time_total} %{speed_download}\\n';
+	const raw = trim(command('timeout 10 curl --socks5-hostname ' + shellquote(proxy) +
+		' --max-time 8 -sS -w ' + shellquote(fmt) + ' ' + shellquote(url) + ' 2>&1'));
+	const idx = index(raw, marker);
+	if (idx < 0) return { error: length(raw) ? raw : 'no response from proxy' };
+	let body = trim(substr(raw, 0, idx));
+	const f = split(trim(substr(raw, idx + length(marker))), /\s+/);
+	if (length(f) < 7) return { error: raw };
+	const code = f[0];
+	const size = to_int(f[1], 0);
+	const speed = to_int(f[6], 0);
+	const mbps = speed / 125000.0;
+	// A 200-byte /trace reply has no meaningful throughput: report the size
+	// instead of an impressive-looking B/s number. Use the 1 MB preset for speed.
+	const speedText = size < 8192 || speed <= 0
+		? '— (ответ ' + size + ' Б, скорость не показательна)'
+		: sprintf('%.2f Мбит/с (%d Б/с)', mbps, speed);
+	if (size > 1024 || length(body) > 400) {
+		// Speed presets answer with megabytes of binary zeros or HTML; that
+		// would bury the metrics under noise, so keep only the numbers.
+		body = (match(body, /^[0\s]+$/) || match(body, /^\s*<(!DOCTYPE|html)/i))
+			? '' : substr(body, 0, 400) + '\n... (ответ ' + size + ' Б, тело сокращено)';
+	}
+	const summary = 'HTTP ' + code + ' · доступ ' + f[4] + ' с · всего ' + f[5] +
+		' с · скорость ' + speedText;
+	const detail = 'DNS ' + f[2] + ' с · connect ' + f[3] + ' с · ' + size + ' Б';
+	return {
+		ok: true, url: url, proxy: proxy,
+		http_code: code, size_bytes: size, ttfb_s: f[4], total_s: f[5],
+		speed_mbps: size < 8192 ? 0 : int(mbps * 100) / 100.0,
+		summary: summary + '\n' + detail,
+		output: summary + '\n' + detail + (length(body) ? '\n\n' + body : '')
+	};
+}
+
+function socks_test(req) {
+	if (!socks_running()) return { error: 'SOCKS5 is not running' };
+	const st = socks_status();
+	const a = req.args ?? {};
+	const url = trim_or(a.url, get_settings().socks_url);
+	if (!match(url, /^https?:\/\/[A-Za-z0-9._~:\/?#@!$&*+,;=%-]+$/))
+		return { error: 'invalid test URL (use http(s):// without spaces or quotes)' };
+	if (to_int(st.idle_minutes, 0) > 0)
+		writefile(SOCKS_ACTIVITY, command('date +%s'));
+	const r = socks_curl_one(url, st.listen + ':' + st.port);
+	if (to_int(st.idle_minutes, 0) > 0)
+		writefile(SOCKS_ACTIVITY, command('date +%s'));
+	if (r.error) return r;
+	if (length(r.output) > 4096)
+		r.output = substr(r.output, 0, 4096) + '\n... (truncated)';
+	return r;
 }
 
 function stop_tool() {
@@ -875,6 +1058,8 @@ function render_config(req) {
 	}
 	if (format == 'amneziavpn' && isMasque)
 		return { error: 'AmneziaVPN does not support MASQUE endpoints' };
+	if (format == 'sing-box' && proto != 'wg')
+		return { error: 'sing-box config is only for WireGuard (wg) endpoints' };
 	if (!length(endpoint)) return { error: 'endpoint required' };
 	let args = ['render-config', '-a', ACCOUNT, '-e', endpoint, '-p', proto,
 		'--conf-type', engineFormat];
@@ -900,7 +1085,8 @@ function render_config(req) {
 	if (a.awg31_disable_cookies && proto == 'awg31') push(args, '--disable-cookies');
 	if (a.awg31_random_trailers === false && proto == 'awg31') push(args, '--random-trailers=false');
 	if (a.mtu) push(args, '--mtu', '' + a.mtu);
-	if (a.dns) push(args, '--dns', a.dns);
+	// sing-box owns its resolvers in its own dns section and rejects -dns.
+	if (engineFormat != 'sing-box' && a.dns) push(args, '--dns', a.dns);
 	const rangeKeys = ['padding', 'rekey_after', 'rekey_timeout', 'reject_after',
 		'keepalive_timeout', 'max_handshakes'];
 	for (let i = 0; i < length(rangeKeys); i++) {
@@ -953,6 +1139,11 @@ function scan_start(req) {
 	const sv = save_opts(req);
 	if (sv.error) return sv;
 	const s = get_settings();
+	// Validate the run BEFORE touching the previous result or progress file:
+	// a rejected combination used to wipe the last scan's results and leave
+	// the progress bar stuck at "starting" with no process behind it.
+	let argv = build_scan_args(s);
+	if (argv.error) return argv;
 
 	ensure_rundir();
 	// The previous result becomes the saved one, so a restart of the page still
@@ -966,14 +1157,13 @@ function scan_start(req) {
 	// the new scan look alive (or dead) before it writes its own.
 	try { unlink(PIDFILE); } catch (e) {}
 	try { unlink(PROGRESS); } catch (e) {}
+	try { unlink(LIVE); } catch (e) {}
 	writefile(PROGRESS, 'starting\n');
 	// The engine redirects with >> (append): a mid-run log clear truncates the
 	// file, and an append writer continues at the new EOF instead of punching
 	// a hole at its stale offset. The reset lives here, where no one writes.
 	writefile(LOG, '');
 
-	let argv = build_scan_args(s);
-	if (argv.error) return argv;
 	// The "scan" subcommand is mandatory - the engine dispatches on argv[1] and
 	// answers "unknown command "-a"" without it.
 	let cmd = BIN + ' scan';
@@ -1004,7 +1194,8 @@ function scan_start(req) {
 		(s.sweep_ports ? 'sweep ' + s.sweep_ports : (s.port > 0 ? s.port : 'auto')) +
 		', telegram ' + (s.tg ? 'on' : 'off') +
 		', tun-ping ' + (s.tun_ping ? 'on' : 'off') +
-		', speed ' + (s.speed ? 'on' : 'off'));
+		', speed ' + (s.speed || s.best_by == 'speed' ? 'on' : 'off') +
+		', speed-all ' + ((s.speed || s.best_by == 'speed') && s.speed_all ? 'on' : 'off'));
 	rpclog('  process', 'pid ' + (length(startedPid) ? startedPid : 'none') +
 		', state ' + (alive ? 'running' : 'FAILED TO START'));
 	rpclog('  files', 'result ' + RESULT + ', engine log ' + LOG);
@@ -1093,6 +1284,7 @@ function scan_status() {
 		alive,
 		tg_alive: tg,
 		scanned: done,
+		live: running ? live_endpoints() : [],
 	};
 }
 
@@ -1376,8 +1568,9 @@ const methods = {
 			auto_i1: false, masque_sni: '', masque_proto: '', masque_attempts: 0,
 			mtu: 0, dns: '',
 			best_by: '', sweep_ports: '', ping_target: '', custom_target: '',
+			socks_port: 0, socks_listen: '', socks_url: '', socks_idle_minutes: 0,
 			tg: false, tun_ping: false, tun_ping_count: 0,
-			full: false, ipv6: false, speed: false,
+			full: false, ipv6: false, speed: false, speed_all: false,
 			exclude_nodes: [], include_nodes: [],
 			include_countries: [], exclude_countries: [],
 		},
@@ -1430,8 +1623,10 @@ const methods = {
 		call: function() { return run_tool(null, 'find-sni'); }
 	},
 	startSocks: {
-		args: { endpoint: '', port: 0, proto: '', masque_sni: '', masque_attempts: 0,
-			i1: '', jc: 0, jmin: 0, jmax: 0, mtu: 0, dns: '',
+		// fmt.socksArgs() shares confParams() with renderConfig and includes
+		// ipv6; ubus rejects undeclared arguments before tool_socks() runs.
+		args: { endpoint: '', port: 0, listen: '', proto: '', masque_sni: '', masque_attempts: 0,
+			i1: '', jc: 0, jmin: 0, jmax: 0, mtu: 0, dns: '', ipv6: false,
 			awg31_padding: '', awg31_rekey_after: '', awg31_rekey_timeout: '',
 			awg31_reject_after: '', awg31_keepalive_timeout: '', awg31_max_handshakes: '',
 			awg31_disable_cookies: false, awg31_random_trailers: false },
@@ -1439,6 +1634,13 @@ const methods = {
 	},
 	stopSocks: {
 		call: function() { return stop_socks(); }
+	},
+	socksStatus: {
+		call: function() { return socks_status(); }
+	},
+	socksTest: {
+		args: { url: '' },
+		call: function(req) { return socks_test(req); }
 	},
 	renderConfig: {
 		args: { endpoint: '', proto: '', format: '', jc: 0, jmin: 0, jmax: 0, i1: '',

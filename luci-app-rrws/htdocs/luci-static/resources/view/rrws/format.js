@@ -115,34 +115,53 @@ function metric(label, value, color) {
 	return frag;
 }
 
+// Parameters the last scan actually tested with. Shared by config export and
+// SOCKS5 so neither can silently use the form's current values instead.
+function confParams() {
+	var d = confData || {};
+	return {
+		// confBase returns numbers as strings ("6", "1280"). rpcd rejects a
+		// string where its method declares an integer, so parse them here.
+		jc: parseInt(d.jc, 10) || 0,
+		jmin: parseInt(d.jmin, 10) || 0,
+		jmax: parseInt(d.jmax, 10) || 0,
+		i1: d.i1 || '',
+		ipv6: String(d.address || '').indexOf(':') >= 0,
+		mtu: parseInt(d.mtu, 10) || 0, dns: d.dns || '',
+		// The engine records the exact SNI the tunnel was tested with. Send it
+		// back so a usque export is the same configuration that was scanned.
+		masque_sni: d.masque_sni || '',
+		awg31_padding: d.awg31_padding || '',
+		awg31_rekey_after: d.awg31_rekey_after || '',
+		awg31_rekey_timeout: d.awg31_rekey_timeout || '',
+		awg31_reject_after: d.awg31_reject_after || '',
+		awg31_keepalive_timeout: d.awg31_keepalive_timeout || '',
+		awg31_max_handshakes: d.awg31_max_handshakes || '',
+		awg31_disable_cookies: !!d.disable_cookies,
+		awg31_random_trailers: d.random_trailers !== false && d.random_trailers !== 0
+	};
+}
+
+function socksArgs(endpoint, port, listen) {
+	var d = confData || {};
+	var args = confParams();
+	args.endpoint = endpoint;
+	args.proto = d.proto || 'awg';
+	args.port = port;
+	args.listen = listen;
+	return args;
+}
+
 return baseclass.extend({
 	setConf: setConf,
 	getConf: function() { return confData || {}; },
 	copyText: copyText,
+	socksArgs: socksArgs,
 	renderConfig: function(endpoint, format) {
-		var d = confData || {};
-		var args = {
-			endpoint: endpoint, format: format || 'native', proto: d.proto || 'awg',
-			// confBase returns numbers as strings ("6", "1280"). rpcd rejects a
-			// string where its method declares an integer, so parse them here.
-			jc: parseInt(d.jc, 10) || 0,
-			jmin: parseInt(d.jmin, 10) || 0,
-			jmax: parseInt(d.jmax, 10) || 0,
-			i1: d.i1 || '',
-			ipv6: String(d.address || '').indexOf(':') >= 0,
-			mtu: parseInt(d.mtu, 10) || 0, dns: d.dns || '',
-			// The engine records the exact SNI the tunnel was tested with. Send it
-			// back so a usque export is the same configuration that was scanned.
-			masque_sni: d.masque_sni || '',
-			awg31_padding: d.awg31_padding || '',
-			awg31_rekey_after: d.awg31_rekey_after || '',
-			awg31_rekey_timeout: d.awg31_rekey_timeout || '',
-			awg31_reject_after: d.awg31_reject_after || '',
-			awg31_keepalive_timeout: d.awg31_keepalive_timeout || '',
-			awg31_max_handshakes: d.awg31_max_handshakes || '',
-			awg31_disable_cookies: !!d.disable_cookies,
-			awg31_random_trailers: d.random_trailers !== false && d.random_trailers !== 0
-		};
+		var args = confParams();
+		args.endpoint = endpoint;
+		args.proto = (confData || {}).proto || 'awg';
+		args.format = format || 'native';
 		return rpc.callRenderConfig(args).then(function(res) {
 			if (!res || res.error) throw new Error(res && res.error || 'Не удалось сгенерировать конфигурацию');
 			return res.content || '';

@@ -61,12 +61,15 @@ type options struct {
 	i1Explicit     bool
 	tunPingCheck   bool
 	speed          bool
-	// LuCI-only knobs kept on top of upstream v0.18: cap the slow speed phase,
-	// probe Telegram through each tunnel, and write a pollable progress file.
+	// LuCI-only knobs kept on top of upstream v0.18: cap or widen the slow
+	// speed phase, probe Telegram through each tunnel, and write a pollable
+	// progress file.
 	speedTop     int
+	speedAll     bool
 	tg           bool
 	tgOnly       bool
 	progressFile string
+	liveFile     string
 	genJunk      bool
 	wantMeta     bool
 	ipv6         bool
@@ -104,6 +107,7 @@ var (
 		{"", "ping-target", "ADDR", fmt.Sprintf("IP address or hostname the TUN PING/LOSS columns measure to, resolved inside the tunnel (default %s); needs -tun-ping", pingTarget)},
 		{"", "tun-ping-count", "N", fmt.Sprintf("echoes per durability burst, %dms apart - a longer burst catches tunnels DPI kills late (default %d, implies -tun-ping)", pingInterval.Milliseconds(), durabilityPings)},
 		{"", "speed", "", "add the SPEED column: after the scan, download-test every endpoint the tables pick, one at a time (slow, and it does not change the ranking)"},
+		{"", "speed-all", "", "with -speed, measure every stable working endpoint instead of the table picks (very slow: one download per tunnel)"},
 		{"", "speed-top", "N", "-speed measures only this many endpoints, taken from the top of the table order; 0 measures every endpoint the tables pick"},
 		{"", "tg", "", "add the TG column: dial Telegram's MTProto data centres through each tunnel and report the round-trip, or \"blocked\" when none answer"},
 		{"", "tg-only", "", "keep only endpoints that reached Telegram (implies -tg)"},
@@ -135,7 +139,7 @@ var (
 		{"", "jc", "N", "junk packet count"},
 		{"", "jmin", "N", "min junk packet size"},
 		{"", "jmax", "N", "max junk packet size"},
-		{"", "i1", "PKT", "custom init packet, or \"none\" to send none (default: built-in iCloud probe)"},
+		{"", "i1", "PKT", "custom init packet, or \"none\" to send none (default: Android QUIC profile)"},
 	}}
 
 	awg31Group = flagGroup{"AmneziaWG 3.1 parameters (-proto awg31), RANGE is N or MIN-MAX", awg31Specs()}
@@ -144,7 +148,7 @@ var (
 		{"o", "output", "FILE", "full per-endpoint report file (default warpscout-report-<timestamp>.txt)"},
 		{"", "no-report", "", "skip the report file entirely (overrides -o)"},
 		{"", "conf", "FILE", "write a ready-to-import config for the best endpoint (\"-\" prints it instead)"},
-		{"", "conf-type", "KIND", "format of -conf: native, usque config.json, mihomo, mihomo-json or amneziavpn"},
+		{"", "conf-type", "KIND", "format of -conf: native (wg/awg .conf, usque config.json), mihomo, mihomo-json, amneziavpn, xray (awg: 3x-ui only) or sing-box (wg only)"},
 		{"", "table-off", "", "add \"Table = off\" to the generated config: bring the interface up without touching routes"},
 		{"", "mtu", "N", "set MTU in the generated config (default: leave the line out)"},
 		{"", "dns", "LIST", "DNS servers in the generated config: comma-separated (default: Cloudflare, following -6)"},
@@ -160,6 +164,7 @@ var (
 		{"", "json", "", "print scan results as JSON on stdout"},
 		{"", "stream-json", "", "stream progress and results as newline-delimited JSON on stdout (for GUIs)"},
 		{"", "progress", "FILE", "write scan progress to this file for the LuCI page, which polls instead of reading stdout"},
+		{"", "live", "FILE", "append every working tunnel as one JSON line for the LuCI live feed"},
 	}}
 
 	registerGroup = flagGroup{"Registration", append([]flagSpec{
@@ -202,7 +207,7 @@ var (
 
 	renderGroup = flagGroup{"Config", append([]flagSpec{
 		{"e", "endpoint", "ADDR", "endpoint to render the config for (IP or ip:port)"},
-		{"", "conf-type", "KIND", "native, mihomo, mihomo-json or amneziavpn"},
+		{"", "conf-type", "KIND", "native, mihomo, mihomo-json, amneziavpn, xray or sing-box"},
 		{"", "table-off", "", "add \"Table = off\" to a native config"},
 		{"", "mtu", "N", "set MTU in the generated config"},
 		{"", "dns", "LIST", "comma-separated DNS servers"},
@@ -310,10 +315,12 @@ func setupScanFlags(fs *flag.FlagSet, o *options) {
 	boolFlag(fs, &o.tunPingCheck, "P", "tun-ping")
 	fs.IntVar(&o.tunPingCount, "tun-ping-count", 0, "")
 	fs.BoolVar(&o.speed, "speed", false, "")
+	fs.BoolVar(&o.speedAll, "speed-all", false, "")
 	fs.IntVar(&o.speedTop, "speed-top", 0, "")
 	fs.BoolVar(&o.tg, "tg", false, "")
 	fs.BoolVar(&o.tgOnly, "tg-only", false, "")
 	fs.StringVar(&o.progressFile, "progress", "", "")
+	fs.StringVar(&o.liveFile, "live", "", "")
 	boolFlag(fs, &o.full, "f", "full")
 	fs.StringVar(&o.node, "node", "", "")
 	fs.StringVar(&o.country, "country", "", "")
@@ -789,8 +796,36 @@ func validateConfType(o options) {
 		fmt.Fprintln(os.Stderr, "-conf-type needs -conf FILE")
 		exitWithCode(2)
 	}
-	if o.tableOff && isMihomo(o.confType) {
+	if o.tableOff && o.confType != confTypeNative {
 		fmt.Fprintf(os.Stderr, "-table-off does not apply to -conf-type %s: the client owns the routes\n", o.confType)
+		exitWithCode(2)
+	}
+	if o.confType == confTypeXray && o.through != "" && isAWGName(o.innerProto) {
+		fmt.Fprintf(os.Stderr, "-conf-type xray cannot chain an inner %s tunnel: 3x-ui runs it outside Xray, where nothing dials it through the outer one; use -inner-proto %s\n", o.innerProto, protoWG)
+		exitWithCode(2)
+	}
+	if o.confType == confTypeSingBox {
+		validateSingBox(o)
+	}
+}
+
+func validateSingBox(o options) {
+	protos := []string{o.proto}
+	if o.through != "" {
+		protos = append(protos, o.innerProto)
+	}
+	for _, p := range protos {
+		if isAWGName(p) {
+			fmt.Fprintf(os.Stderr, "-conf-type sing-box has no %s: sing-box itself has no AmneziaWG, only its forks do\n", p)
+			exitWithCode(2)
+		}
+		if p == protoMASQUE || p == protoMASQUEH2 {
+			fmt.Fprintf(os.Stderr, "-conf-type sing-box has no %s yet: it comes once sing-box's MASQUE client leaves alpha\n", p)
+			exitWithCode(2)
+		}
+	}
+	if o.dns != "" {
+		fmt.Fprintln(os.Stderr, "-dns does not apply to -conf-type sing-box: resolvers go into its own dns section")
 		exitWithCode(2)
 	}
 }
@@ -800,15 +835,14 @@ func applyDNS(o *options) {
 		return
 	}
 	// render-config has no -conf: it renders to stdout. scan records -dns in
-	// its JSON result instead of writing a config there; the LuCI page passes
-	// the DNS the scan actually used, and refusing it made scans with a filled
-	// DNS field die before starting. Only commands that write a config need
-	// -conf to be present.
+	// its JSON result instead of writing a config there, and socks uses -dns to
+	// reproduce the resolver the tunnel was tested with. Only commands that
+	// write a config need -conf to be present.
 	cmd := ""
 	if len(os.Args) > 1 {
 		cmd = os.Args[1]
 	}
-	if o.conf == "" && cmd != "render-config" && cmd != "scan" {
+	if o.conf == "" && cmd != "render-config" && cmd != "scan" && cmd != "socks" {
 		fmt.Fprintln(os.Stderr, "-dns and -no-dns need -conf FILE")
 		exitWithCode(2)
 	}

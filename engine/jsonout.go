@@ -146,34 +146,40 @@ func jsonFromPhaseOpts(ph phaseResult, o options) luciJSONReport {
 		if r.ok {
 			rep.Working++
 		}
-		e := luciJSONEndpoint{
-			Endpoint:  r.endpoint,
-			IP:        r.ip.String(),
-			Node:      r.exit.colo,
-			Country:   r.exit.loc,
-			City:      r.exit.coloCity,
-			PingMs:    ms(r.epPing),
-			TunPingMs: ms(r.tunPing),
-			LossPct:   int(r.loss*100 + 0.5),
-			// speed is only set by the -speed phase; leave it unmeasured
-			// otherwise so the UI can tell "0 Mbit" from "not tested".
-			SpeedMbps:     r.speed,
-			SpeedMeasured: r.speedMeasured,
-			Probed:        r.ok,
-			Torn:          r.ok && !r.durable,
-			TGSeen:        r.tgSeen,
-			TGOK:          r.tgOK,
-			TGRTTMs:       ms(r.tg),
-			TGDCs:         popcount8(r.tgDCs),
-			TGTotal:       len(telegramDCs),
-			Measured:      r.measured,
-		}
+		e := luciEndpointFrom(r)
 		if e.TGOK && e.TGSeen {
 			rep.TGOK++
 		}
 		rep.Endpoints = append(rep.Endpoints, e)
 	}
 	return rep
+}
+
+// luciEndpointFrom is shared by the final --json report and the -live feed so
+// the fields a tunnel shows while the scan runs match its final result row.
+func luciEndpointFrom(r endpointResult) luciJSONEndpoint {
+	return luciJSONEndpoint{
+		Endpoint:  r.endpoint,
+		IP:        r.ip.String(),
+		Node:      r.exit.colo,
+		Country:   r.exit.loc,
+		City:      r.exit.coloCity,
+		PingMs:    ms(r.epPing),
+		TunPingMs: ms(r.tunPing),
+		LossPct:   int(r.loss*100 + 0.5),
+		// speed is only set by the -speed phase; leave it unmeasured
+		// otherwise so the UI can tell "0 Mbit" from "not tested".
+		SpeedMbps:     r.speed,
+		SpeedMeasured: r.speedMeasured,
+		Probed:        r.ok,
+		Torn:          r.ok && !r.durable,
+		TGSeen:        r.tgSeen,
+		TGOK:          r.tgOK,
+		TGRTTMs:       ms(r.tg),
+		TGDCs:         popcount8(r.tgDCs),
+		TGTotal:       len(telegramDCs),
+		Measured:      r.measured,
+	}
 }
 
 // ms renders a duration as whole milliseconds; an unmeasured value stays 0,

@@ -20,6 +20,10 @@ function exportFormats() {
 		: [['native', 'Скачать ' + fmt.confTitle(), 'text/plain', 'conf']];
 	list.push(['mihomo', 'Скачать mihomo YAML', 'text/yaml', 'yaml']);
 	list.push(['mihomo-json', 'Скачать mihomo JSON', 'application/json', 'json']);
+	list.push(['xray', 'Скачать Xray JSON', 'application/json', 'json']);
+	// sing-box has no AmneziaWG and its MASQUE client is still alpha.
+	if (proto === 'wg')
+		list.push(['sing-box', 'Скачать sing-box JSON', 'application/json', 'json']);
 	if (!isMasque)
 		list.push(['amneziavpn', 'Скачать AmneziaVPN key', 'text/plain', 'vpn']);
 	return list;
@@ -43,7 +47,7 @@ function downloadText(text, mime, name) {
 function reportText(list, res) {
 	var lines = [
 		'# WARP-Scout_OpenWRT report',
-		'# found: ' + (res && res.working || 0) + ', probed: ' + (res && res.probed || list.length),
+		'# found: ' + list.length + ', probed: ' + (res && res.probed || list.length),
 		'# endpoint\tnode\tcountry\tcity\tping_ms\ttun_ping_ms\tloss_pct\tspeed_mbps\ttelegram',
 		''
 	];
@@ -62,11 +66,24 @@ function renderResults(view, res) {
 	if (!box) return;
 	while (box.firstChild) box.removeChild(box.firstChild);
 
-	// Android shows every tested row: working, torn and failed alike.
-	var list = (res && res.endpoints) || [];
+	// Hide rows that cannot be used: failed probes and tunnels DPI tore down
+	// mid-stream. Report how many were hidden so the counts still add up.
+	var all = (res && res.endpoints) || [];
+	var list = [], tornCount = 0, failedCount = 0;
+	all.forEach(function(r) {
+		if (!r.probed) failedCount++;
+		else if (r.torn) tornCount++;
+		else list.push(r);
+	});
+	var tgGood = 0;
+	list.forEach(function(r) { if (r.tg_ok) tgGood++; });
 	var head = E('div', { style: 'display:flex;justify-content:space-between;align-items:center;margin:10px 0;gap:8px' });
-	var title = 'Найдено: ' + (res && res.working || 0) +
-		(res && res.tg_working ? ' (с Telegram: ' + res.tg_working + ')' : '') + '.';
+	var title = 'Найдено стабильных: ' + list.length +
+		(tgGood ? ' (с Telegram: ' + tgGood + ')' : '') +
+		((tornCount || failedCount) ? ' · скрыто: ' +
+			(tornCount ? tornCount + ' оборвано' : '') +
+			(tornCount && failedCount ? ', ' : '') +
+			(failedCount ? failedCount + ' не прошли' : '') : '') + '.';
 
 	// Node codes present in this result, most frequent first. Read from `list`
 	// rather than the sorted copy below: this runs before the sort exists, and
@@ -180,7 +197,7 @@ function renderResults(view, res) {
 		  bestOf: function(rows) {
 			  for (var i = 0; i < rows.length; i++)
 				  if (!rows[i].torn && rows[i].tg_ok) return i;
-			  return -1;
+			  return rows.length ? 0 : -1;
 		  } },
 		{ id: 'speed', label: 'Скорость', defDir: 'desc',
 		  title: 'Измеренные при наличии замера стоят наверху от быстрых к медленным; повторное нажатие переворачивает блок',
@@ -376,37 +393,23 @@ function renderResults(view, res) {
 		// Node chips above filter the rows without touching the stored result,
 		// so switching a filter keeps the current sort and can be undone.
 		var rows = hasNodeFilter ? list.filter(function(r) { return nodeFilter[r.node || '']; }) : list;
-		var sorted;
-		if ((sortId === 'default' || sortId === 'speed') && measuredCount) {
-			// The run measured speed, so the measured endpoints lead the list -
-			var dirMul = (sortId === 'speed' ? sortDir : -1);
-			var head = rows.filter(function(r) { return r.speed_measured; })
-				.sort(function(a, b) { return dirMul * ((a.speed_mbps || 0) - (b.speed_mbps || 0)); });
-			sorted = head.concat(rows.filter(function(r) { return !r.speed_measured; }));
-		} else {
-			sorted = rows.slice().sort(function(a, b) {
-				// Direction is applied by each comparator, not by negating its
-				// result here. Negating the whole comparison also flipped the
-				// "unmeasured sinks to the bottom" rule, which is what put 515
-				// endpoints without a speed figure at the TOP of a descending sort.
-				return comparators[sortId](a, b, sortDir);
-			});
-		}
+		// One comparator per key. Speed measurement must NOT hijack "default":
+		// default ranks by Telegram, stability, loss and latency, while the
+		// speed key ranks by measured throughput with unmeasured rows last.
+		var sorted = rows.slice().sort(function(a, b) {
+			// Direction is applied by each comparator, not by negating its
+			// result here. Negating the whole comparison also flipped the
+			// "unmeasured sinks to the bottom" rule, which put untested rows
+			// at the TOP of a descending sort.
+			return comparators[sortId](a, b, sortDir);
+		});
 
-		// "ЛУЧШИЙ" follows the sort: it marks the first row in the order shown.
-		// When speed was measured the head above is ordered by its own speed
-		// comparator, so bestOf() on that reordered array would pick a row from
-		// a different order. Use the head's first row for those sorts instead.
+		// "ЛУЧШИЙ" is picked from the actual order shown by the active key.
 		var bestIdx = -1;
-		if ((sortId === 'default' || sortId === 'speed') && measuredCount &&
-		    sorted.length && sorted[0].speed_measured) {
-			bestIdx = 0;
-		} else {
-			for (var si = 0; si < SORTS.length; si++) {
-				if (SORTS[si].id !== sortId) continue;
-				bestIdx = SORTS[si].bestOf(sorted);
-				break;
-			}
+		for (var si = 0; si < SORTS.length; si++) {
+			if (SORTS[si].id !== sortId) continue;
+			bestIdx = SORTS[si].bestOf(sorted);
+			break;
 		}
 
 		sorted.forEach(function(r, i) {

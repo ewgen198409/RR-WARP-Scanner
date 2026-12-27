@@ -129,7 +129,7 @@ func TestDNSAllowedForScanWithoutConf(t *testing.T) {
 
 func TestProgressLabelUsesPhaseName(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "progress")
-	pe := newProgressEmitter(newProgressWriter(path))
+	pe := newProgressEmitter(newProgressWriter(path), nil)
 	cases := []struct {
 		label string
 		want  string

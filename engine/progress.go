@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -51,10 +52,51 @@ func (p *progressWriter) write(line string) {
 	_ = os.Rename(tmp, p.path)
 }
 
+// liveWriter appends one JSON line per working tunnel as soon as phase 2
+// verifies it, so the LuCI page can show a live feed instead of a bare bar.
+type liveWriter struct {
+	mu   sync.Mutex
+	file *os.File
+}
+
+func newLiveWriter(path string) *liveWriter {
+	if path == "" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return nil
+	}
+	return &liveWriter{file: f}
+}
+
+func (w *liveWriter) add(r endpointResult) {
+	if w == nil {
+		return
+	}
+	line, err := json.Marshal(luciEndpointFrom(r))
+	if err != nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, _ = w.file.Write(append(line, '\n'))
+}
+
+func (w *liveWriter) close() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_ = w.file.Close()
+}
+
 // emitProgress mirrors the scan's emit stream into the progress file, so the UI
 // gets a live percentage without the backend having to parse stderr.
 type progressEmitter struct {
 	pw    *progressWriter
+	live  *liveWriter
 	inner emitter
 	total int
 	done  int
@@ -63,11 +105,11 @@ type progressEmitter struct {
 }
 
 // newProgressEmitter builds the single emitter shared by every phase of one run.
-func newProgressEmitter(pw *progressWriter) *progressEmitter {
-	if pw == nil {
+func newProgressEmitter(pw *progressWriter, live *liveWriter) *progressEmitter {
+	if pw == nil && live == nil {
 		return nil
 	}
-	return &progressEmitter{pw: pw}
+	return &progressEmitter{pw: pw, live: live}
 }
 
 // finish writes the terminal "done" marker. Called once, when the whole run is
@@ -124,6 +166,12 @@ func (pe *progressEmitter) emit(msg tea.Msg) {
 			pe.label = "phase2"
 		}
 		pe.pw.set(pe.label, pe.done, pe.total)
+	case foundMsg:
+		// Only stable working tunnels go to the live feed; torn and failed ones
+		// are filtered out just as they are in the results view.
+		if m.result.ok && m.result.durable {
+			pe.live.add(m.result)
+		}
 	case probedMsg:
 		pe.done++
 		pe.pw.set(pe.label, pe.done, pe.total)

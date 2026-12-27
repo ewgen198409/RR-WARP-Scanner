@@ -12,6 +12,7 @@
 					"scanStatus",
 					"scanResult",
 					"scanLog",
+					"socksStatus",
 					"toolStatus",
 					"toolResult"
 				]
@@ -35,6 +36,7 @@
 					"startSocks",
 					"stopSocks",
 					"stopTool",
+					"socksTest",
 					"renderConfig"
 				]
 			},

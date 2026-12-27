@@ -223,7 +223,9 @@ func runScanCmd(ctx context.Context, opts options) error {
 		outer = n
 	}
 	pw := newProgressWriter(opts.progressFile)
-	pe := newProgressEmitter(pw)
+	live := newLiveWriter(opts.liveFile)
+	defer live.close()
+	pe := newProgressEmitter(pw, live)
 	if pw != nil {
 		defer pe.finish()
 	}
@@ -264,7 +266,7 @@ func runScanCmd(ctx context.Context, opts options) error {
 			fmt.Fprintln(os.Stderr, errPal.dim("\n-best-by speed ranks by throughput, so the speedtest phase runs even without -speed"))
 		}
 		runWithUI(opts, cancel, false, "", "q to skip the rest", pe, func(emit emitter) {
-			measureSpeed(ctx, ph, time.Duration(opts.timeoutSec)*time.Second, opts.speedTop, emit)
+			measureSpeed(ctx, ph, time.Duration(opts.timeoutSec)*time.Second, opts.speedTop, opts.speedAll, emit)
 		})
 	}
 	// Held rather than returned: the scan itself succeeded, so the report file is
@@ -328,11 +330,8 @@ func showsSpeed(opts options) bool {
 	return !opts.noReport && opts.output != ""
 }
 
-func measureSpeed(ctx context.Context, ph phaseResult, timeout time.Duration, speedTop int, emit emitter) {
-	picks := speedTargets(ph.results)
-	if speedTop > 0 && len(picks) > speedTop {
-		picks = picks[:speedTop]
-	}
+func measureSpeed(ctx context.Context, ph phaseResult, timeout time.Duration, speedTop int, speedAll bool, emit emitter) {
+	picks := speedMeasureTargets(ph.results, speedTop, speedAll)
 	const label = "Speedtest phase: measuring picked endpoints one at a time"
 	emit(barBeginMsg{label: label, total: len(picks)})
 
@@ -490,12 +489,17 @@ func writeConfFile(opts options, ph phaseResult) error {
 	fmt.Fprintln(os.Stderr, errPal.dim(fmt.Sprintf("\n%s config for %s written to %s", ph.run.name, best.endpoint, opts.conf)))
 	if outer != nil {
 		note := fmt.Sprintf("  it holds both tunnels of the chain (outer %s) - split it in two before use", outer.label)
-		if isMihomo(opts.confType) {
-			note = fmt.Sprintf("  it chains through %s itself (dialer-proxy)", outer.label)
+		if via, ok := chainFields[opts.confType]; ok {
+			note = fmt.Sprintf("  it chains through %s itself (%s)", outer.label, via)
 		}
 		fmt.Fprintln(os.Stderr, errPal.dim(note))
 	}
-	if ph.run.isMASQUE() && !isMihomo(opts.confType) {
+	if opts.confType == confTypeXray {
+		if note := xrayNote(ph.run); note != "" {
+			fmt.Fprintln(os.Stderr, errPal.dim("  "+note))
+		}
+	}
+	if ph.run.isMASQUE() && opts.confType == confTypeNative {
 		if _, port, err := net.SplitHostPort(best.endpoint); err == nil {
 			h2 := ""
 			if ph.run.isH2() {

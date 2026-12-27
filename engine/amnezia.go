@@ -57,7 +57,7 @@ func encodeAmneziaVPN(native string, isAWG bool) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("amneziavpn: config has no Endpoint")
 	}
-	host, port, err := splitEndpoint(endpoint)
+	host, port, err := amneziaEndpoint(endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +196,9 @@ func supportedAmneziaDNS(dns []string) bool {
 	return true
 }
 
-func splitEndpoint(endpoint string) (string, int, error) {
+// AmneziaVPN needs a literal IPv4 endpoint (or a bracketed IPv6 one); a domain
+// would have to be resolved by the client, which its import format does not do.
+func amneziaEndpoint(endpoint string) (string, int, error) {
 	host, portStr, err := net.SplitHostPort(endpoint)
 	if err != nil {
 		return "", 0, fmt.Errorf("amneziavpn: bad endpoint %q: %v", endpoint, err)
