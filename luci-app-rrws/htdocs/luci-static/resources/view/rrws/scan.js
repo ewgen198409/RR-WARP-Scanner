@@ -1,7 +1,7 @@
 'use strict';
 'require view';
-'require ui';
 'require view.rrws.rpc as rrwsRpc';
+'require view.rrws.notify as rrwsNotify';
 'require view.rrws.format as fmt';
 'require view.rrws.widgets as wdg';
 'require view.rrws.css as rrwsCss';
@@ -38,6 +38,7 @@ var callSocksStatus   = rrwsRpc.callSocksStatus;
 var callStartSocks    = rrwsRpc.callStartSocks;
 var callStopSocks     = rrwsRpc.callStopSocks;
 var callSocksTest     = rrwsRpc.callSocksTest;
+var notify            = rrwsNotify.show;
 
 var mkCheckList     = wdg.mkCheckList;
 var checkListValues = wdg.checkListValues;
@@ -202,7 +203,7 @@ return view.extend({
 			var p = acct.registered ? callRenewAccount() : callRegister();
 			p.then(function(r) {
 				if (r && r.error) {
-					ui.addNotification(null, E('p', {}, r.error), 'error');
+					notify(E('p', {}, r.error), 'error');
 					regBtn.disabled = false;
 					regBtn.textContent = acct.registered ? 'Перерегистрировать' : 'Зарегистрировать WARP';
 					return;
@@ -580,7 +581,7 @@ return view.extend({
 		// for WG/AWG so the form does not suggest unrelated settings.
 		var masqueFields = E('div');
 		masqueFields.appendChild(f('MASQUE SNI', E('input', {
-			type: 'text', name: 'masque_sni', value: s.masque_sni || '', style: 'width:220px' })));
+			type: 'text', name: 'masque_sni', value: s.masque_sni || 'www.apple.com', style: 'width:220px' })));
 		masqueFields.appendChild(f('Попытки MASQUE', num('masque_attempts', s.masque_attempts || 3, 1, 20, 70)));
 		var syncMasqueFields = function() {
 			masqueFields.style.display = (protoSel.value || '').indexOf('masque') === 0 ? '' : 'none';
@@ -953,28 +954,38 @@ return view.extend({
 		stopBtn.disabled = true;
 
 		startBtn.addEventListener('click', function() {
-			self.collectAndSave().then(function() {
-				startBtn.disabled = true;
-				stopBtn.disabled = false;
-				self.setAccountActionsEnabled(false);
-				callScanStart().then(function(r) {
-					if (r && r.error) {
-						ui.addNotification(null, E('p', {}, r.error), 'error');
+			callSocksStatus().then(function(socks) {
+				if (socks && socks.running) {
+					notify('Сначала остановите SOCKS5-прокси, затем запустите поиск туннелей.', 'error');
+					return;
+				}
+				return self.collectAndSave().then(function() {
+					startBtn.disabled = true;
+					stopBtn.disabled = false;
+					self.setAccountActionsEnabled(false);
+					callScanStart().then(function(r) {
+						if (r && r.error) {
+							notify(r.error, 'error');
+							startBtn.disabled = false;
+							stopBtn.disabled = true;
+							self.setAccountActionsEnabled(true);
+							return;
+						}
+						self.pollScan();
+					}, function(e) {
 						startBtn.disabled = false;
 						stopBtn.disabled = true;
+						// No poll starts on a rejected launch, but the account buttons
+						// were already locked above - unlock them here as well.
 						self.setAccountActionsEnabled(true);
-						return;
-					}
-					self.pollScan();
-				}, function() {
-					startBtn.disabled = false;
-					stopBtn.disabled = true;
-					// No poll starts on a rejected launch, but the account buttons
-					// were already locked above - unlock them here as well.
-					self.setAccountActionsEnabled(true);
+						notify('Не удалось запустить поиск: ' + (e && e.message ? e.message : e), 'error');
+					});
+				}, function(e) {
+					notify('Не удалось сохранить настройки: ' + (e && e.message ? e.message : e), 'error');
 				});
 			}, function(e) {
-				ui.addNotification(null, E('p', {}, 'Не удалось сохранить настройки: ' + (e && e.message ? e.message : e)), 'error');
+				notify('Не удалось проверить состояние SOCKS5: ' +
+					(e && e.message ? e.message : e), 'error');
 			});
 		});
 
@@ -1005,7 +1016,7 @@ return view.extend({
 		junkBtn.addEventListener('click', function() {
 			self.collectAndSave().then(function() {
 				callFindJunk().then(function(r) {
-					if (r && r.error) ui.addNotification(null, E('p', {}, r.error), 'error');
+					if (r && r.error) notify(r.error, 'error');
 					else self.pollTool('find-junk');
 				});
 			});
@@ -1016,7 +1027,7 @@ return view.extend({
 		sniBtn.addEventListener('click', function() {
 			self.collectAndSave().then(function() {
 				callFindSNI().then(function(r) {
-					if (r && r.error) ui.addNotification(null, E('p', {}, r.error), 'error');
+					if (r && r.error) notify(r.error, 'error');
 					else self.pollTool('find-sni');
 				});
 			});
@@ -1077,8 +1088,11 @@ return view.extend({
 		// Above the results: one tunnel from the last scan exposed as a local
 		// SOCKS5 proxy for live checks (curl / browser / geo lookup).
 		// The whole section is only active when a scan produced working rows.
-		var socksBox = E('div', { 'class': 'cbi-section rrws-panel', style: 'margin:10px 0' });
-		var socksTitle = E('h3', {}, 'SOCKS5-прокси (тест туннеля)');
+		var socksBox = E('details', {
+			'class': 'cbi-section rrws-panel rrws-disclosure',
+			style: 'margin:10px 0'
+		});
+		var socksTitle = E('summary', {}, 'SOCKS5-прокси (тест туннеля)');
 		socksBox.appendChild(socksTitle);
 		socksBox.appendChild(E('div', { 'class': 'text-muted', style: 'font-size:12px;margin:2px 0 10px' },
 			'Поднимает один туннель к выбранному эндпоинту с параметрами последнего скана и отдаёт его как локальный SOCKS5. ' +
@@ -1097,7 +1111,7 @@ return view.extend({
 
 		var socksPort = E('input', {
 			type: 'number', name: 'socks_port', min: '1', max: '65535',
-			value: s.socks_port || 1080, style: 'width:90px'
+			value: s.socks_port || 1090, style: 'width:90px'
 		});
 		var socksListen = E('select', { name: 'socks_listen' });
 		[['127.0.0.1', '127.0.0.1 (только с роутера)'],
@@ -1291,7 +1305,7 @@ return view.extend({
 				if (self.stopToolBtn) self.stopToolBtn.disabled = true;
 				callToolResult().then(function(r) {
 					var data = r && r.result;
-					if (data && data.error) ui.addNotification(null, E('p', {}, data.error), 'error');
+					if (data && data.error) notify(data.error, 'error');
 					else if (data && kind === 'find-junk' && data.junk)
 						(function() {
 							var root = document.querySelector('.cbi-map');
@@ -1309,8 +1323,8 @@ return view.extend({
 							if (auto) auto.checked = false;
 							callSaveSettings({ jc: junk.jc, jmin: junk.jmin, jmax: junk.jmax,
 								i1: junk.i1 || '', gen_i1: '', auto_i1: false });
-							ui.addNotification(null, E('p', {}, 'Найдены AWG-параметры: Jc=' + junk.jc + ', Jmin=' +
-								junk.jmin + ', Jmax=' + junk.jmax + '. Они сохранены.'), 'info');
+							notify('Найдены AWG-параметры: Jc=' + junk.jc + ', Jmin=' +
+								junk.jmin + ', Jmax=' + junk.jmax + '. Они сохранены.', 'info');
 						})();
 					else if (data && kind === 'find-sni' && data.sni)
 						(function() {
@@ -1325,8 +1339,8 @@ return view.extend({
 							callSaveSettings({ masque_sni: data.sni.sni || '', masque_proto: self.masqueProto });
 							var protoLabel = data.sni.protocol === 'masque-h2'
 								? 'masque-h2, TCP/H2' : 'masque, QUIC/H3';
-							ui.addNotification(null, E('p', {}, 'MASQUE SNI: ' + data.sni.sni + ' (' +
-								protoLabel + '). Параметр сохранён.'), 'info');
+							notify('MASQUE SNI: ' + data.sni.sni + ' (' +
+								protoLabel + '). Параметр сохранён.', 'info');
 						})();
 					// A successful search already has a short notification above.
 					// Dumping the whole engine log as a second popup added nothing
@@ -1334,7 +1348,7 @@ return view.extend({
 					// tail of the log to explain what went wrong.
 					if (!data && r && r.log && r.log.trim()) {
 						var tail = r.log.slice(-1200);
-						ui.addNotification(null, E('pre', { style: 'max-height:200px;overflow:auto' }, tail), 'error');
+						notify(E('pre', { style: 'max-height:200px;overflow:auto;margin:0;white-space:pre-wrap' }, tail), 'error');
 					}
 				});
 			});
@@ -1368,7 +1382,7 @@ return view.extend({
 			// otherwise keep the value find-sni discovered (H2 included).
 			masque_proto: (g('proto') || '').indexOf('masque') === 0
 				? g('proto') : (g('masque_proto') || self.masqueProto || 'masque'),
-			masque_sni: g('masque_sni') || '',
+			masque_sni: g('masque_sni') || 'www.apple.com',
 			masque_attempts: parseInt(g('masque_attempts'), 10) || 3,
 			custom_target: g('custom_target') || '',
 			auto_i1: c('auto_i1'),
@@ -1379,7 +1393,7 @@ return view.extend({
 			best_by: g('best_by') || 'ping',
 			sweep_ports: g('sweep_ports') || '',
 			ping_target: g('ping_target') || '',
-			socks_port: parseInt(g('socks_port'), 10) || 1080,
+			socks_port: parseInt(g('socks_port'), 10) || 1090,
 			socks_listen: g('socks_listen') || '127.0.0.1',
 			socks_url: g('socks_url') || SOCKS_DEFAULT_URL,
 			socks_idle_minutes: parseInt(g('socks_idle_minutes'), 10) || 0,
@@ -1485,7 +1499,7 @@ return view.extend({
 	},
 
 	socksPortValue: function() {
-		var n = parseInt(this.socksPort ? this.socksPort.value : '1080', 10);
+		var n = parseInt(this.socksPort ? this.socksPort.value : '1090', 10);
 		return (n >= 1 && n <= 65535) ? n : 0;
 	},
 
@@ -1496,6 +1510,9 @@ return view.extend({
 		if (st) this.socksStatus = st;
 		var cur = this.socksStatus || { running: false };
 		var running = !!cur.running;
+		// Keep the live proxy status, controls and test output visible while it
+		// is active, even though the section starts collapsed on page load.
+		if (running && this.socksBoxEl) this.socksBoxEl.open = true;
 		// The section is inert until a search has produced stable working rows
 		// (from the final result or the live feed), except for stopping a proxy
 		// that is still running. An ongoing scan must NOT lock SOCKS5: testing a
@@ -1562,7 +1579,7 @@ return view.extend({
 			var args = fmt.socksArgs(ep, port, self.socksListen.value);
 			return callStartSocks(args).then(function(r) {
 				if (r && r.error) {
-					ui.addNotification(null, E('p', {}, 'SOCKS5: ' + r.error), 'error');
+					notify('SOCKS5: ' + r.error, 'error');
 					self.syncSocksUi({ running: false });
 					return;
 				}
@@ -1572,11 +1589,11 @@ return view.extend({
 				});
 				self.pollSocksStatus();
 			}, function(e) {
-				ui.addNotification(null, E('p', {}, 'SOCKS5: ' + (e && e.message ? e.message : e)), 'error');
+				notify('SOCKS5: ' + (e && e.message ? e.message : e), 'error');
 				self.syncSocksUi({ running: false });
 			});
 		}, function(e) {
-			ui.addNotification(null, E('p', {}, 'SOCKS5: ' + e.message), 'error');
+			notify('SOCKS5: ' + e.message, 'error');
 			self.syncSocksUi({ running: false });
 		});
 	},
@@ -1587,7 +1604,7 @@ return view.extend({
 			if (self.socksPollFn) { L.Poll.remove(self.socksPollFn); self.socksPollFn = null; }
 			self.syncSocksUi({ running: false });
 		}, function(e) {
-			ui.addNotification(null, E('p', {}, 'SOCKS5: ' + e.message), 'error');
+			notify('SOCKS5: ' + e.message, 'error');
 		});
 	},
 

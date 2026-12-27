@@ -98,14 +98,14 @@ const DEFAULTS = {
 	awg31_reject_after: '180',
 	awg31_keepalive_timeout: '10',
 	awg31_max_handshakes: '18',
-	auto_i1: 1, masque_sni: '', masque_attempts: 3,
+	auto_i1: 1, masque_sni: 'www.apple.com', masque_attempts: 3,
 	masque_proto: 'masque',
 	awg31_disable_cookies: 0, awg31_random_trailers: 1,
 	// The engine's tunnel MTU is 1280 (1220 when nested), and config exports
 	// already fall back to 1280; 0 remains a deliberate "leave MTU out" value.
 	mtu: 1280, dns: '', best_by: 'ping', sweep_ports: '',
 	ping_target: '1.1.1.1', custom_target: '',
-	socks_port: 1080, socks_listen: '127.0.0.1',
+	socks_port: 1090, socks_listen: '127.0.0.1',
 	socks_url: 'https://speed.cloudflare.com/meta',
 	socks_idle_minutes: 10,
 	tg: 0,
@@ -410,7 +410,8 @@ function get_settings() {
 	// fields. An empty value there means "engine default", so report the real
 	// number instead of an empty string (build_scan_args and confBase use it).
 	const defaultBacked = ['awg31_padding', 'awg31_rekey_after', 'awg31_rekey_timeout',
-		'awg31_reject_after', 'awg31_keepalive_timeout', 'awg31_max_handshakes', 'ping_target'];
+		'awg31_reject_after', 'awg31_keepalive_timeout', 'awg31_max_handshakes',
+		'ping_target', 'masque_sni'];
 	for (let i = 0; i < length(defaultBacked); i++) {
 		const k = defaultBacked[i];
 		if (out[k] === '') out[k] = DEFAULTS[k];
@@ -481,7 +482,7 @@ function conf_base() {
 		// MASQUE's only "config" is usque's, where the SNI is the part DPI cares
 		// about. The engine records what it tested; fall back to the form for
 		// results written before that field existed.
-		masque_sni: rc.masque_sni ? rc.masque_sni : (s.masque_sni || ''),
+		masque_sni: rc.masque_sni ? rc.masque_sni : (s.masque_sni || DEFAULTS.masque_sni),
 		awg31_padding: is_awg31 ? pick(rc.awg31_padding, s.awg31_padding, DEFAULTS.awg31_padding) : '',
 		awg31_rekey_after: is_awg31 ? pick(rc.awg31_rekey_after, s.awg31_rekey_after, DEFAULTS.awg31_rekey_after) : '',
 		awg31_rekey_timeout: is_awg31 ? pick(rc.awg31_rekey_timeout, s.awg31_rekey_timeout, DEFAULTS.awg31_rekey_timeout) : '',
@@ -561,7 +562,7 @@ if (a.jc != null) merged.jc = clamp(to_int(a.jc, 6), 1, 128);
 	if (a.i1 != null) merged.i1 = trim_or(a.i1, '');
 	if (a.i1_sni != null) merged.i1_sni = trim_or(a.i1_sni, '');
 	if (a.auto_i1 != null) merged.auto_i1 = a.auto_i1 ? 1 : 0;
-	if (a.masque_sni != null) merged.masque_sni = trim_or(a.masque_sni, '');
+	if (a.masque_sni != null) merged.masque_sni = trim_or(a.masque_sni, DEFAULTS.masque_sni);
 	if (a.masque_proto != null) {
 		const mp = trim_or(a.masque_proto, 'masque');
 		if (mp != 'masque' && mp != 'masque-h2')
@@ -623,7 +624,7 @@ if (a.exclude_nodes != null) merged.exclude_nodes = a.exclude_nodes;
 		',"i1":"' + json_escape(merged.i1) + '"' +
 		',"i1_sni":"' + json_escape(merged.i1_sni) + '"' +
 		',"auto_i1":' + (merged.auto_i1 ? 1 : 0) +
-		',"masque_sni":"' + json_escape(merged.masque_sni || '') + '"' +
+		',"masque_sni":"' + json_escape(merged.masque_sni || DEFAULTS.masque_sni) + '"' +
 		',"masque_proto":"' + json_escape(merged.masque_proto || 'masque') + '"' +
 		',"masque_attempts":' + (merged.masque_attempts || 3) +
 		',"mtu":' + (merged.mtu || 0) +
@@ -848,7 +849,7 @@ function tool_socks(req) {
 		return { error: 'another operation is already running' };
 	const a = req.args ?? {};
 	const proto = trim_or(a.proto, get_settings().proto);
-	const port = clamp(to_int(a.port, 1080), 1, 65535);
+	const port = clamp(to_int(a.port, DEFAULTS.socks_port), 1, 65535);
 	const listen = trim_or(a.listen, '127.0.0.1');
 	const endpoint = trim_or(a.endpoint, '');
 	if (!length(endpoint)) return { error: 'endpoint required' };
@@ -911,6 +912,30 @@ function tool_socks(req) {
 		const msg = length(tail) > 300 ? substr(tail, length(tail) - 300) : tail;
 		return { error: 'SOCKS did not start: ' + (length(msg) ? msg : 'see logread | grep rrws') };
 	}
+	// A pid only means the Go process was spawned; it still has to build the
+	// tunnel and bind the SOCKS socket. Returning here enabled the Test button
+	// during that window, so curl got an immediate connection-refused / HTTP 000.
+	let listening = false;
+	let listenWaited = 0;
+	while (listenWaited < 200 && file_exists('/proc/' + pid)) {
+		const sockets = command('netstat -ltn 2>/dev/null');
+		if (index(sockets, listen + ':' + port) >= 0) {
+			listening = true;
+			break;
+		}
+		command('sleep 0.1');
+		listenWaited++;
+	}
+	if (!listening) {
+		const pgid = trim(command("awk '{print $5}' /proc/" + pid + '/stat 2>/dev/null'));
+		if (length(pgid)) command('kill -TERM -- -' + pgid + ' 2>/dev/null');
+		command('kill -TERM ' + pid + ' 2>/dev/null');
+		try { unlink(SOCKS_PID); } catch (e) {}
+		const tail = trim(read_file(SOCKS_LOG) ?? '');
+		const msg = length(tail) > 300 ? substr(tail, length(tail) - 300) : tail;
+		return { error: 'SOCKS did not open ' + listen + ':' + port +
+			(length(msg) ? ': ' + msg : ' within 20 seconds') };
+	}
 	writefile(SOCKS_STATE, '{"endpoint":"' + json_escape(endpoint) + '","proto":"' +
 		json_escape(proto) + '","port":' + port + ',"listen":"' + json_escape(listen) +
 		'","pid":' + pid + ',"idle_minutes":' + get_settings().socks_idle_minutes + '}');
@@ -963,7 +988,7 @@ function socks_status() {
 		running: running,
 		endpoint: active.endpoint ?? '',
 		proto: active.proto ?? '',
-		port: to_int(active.port, 1080),
+		port: to_int(active.port, DEFAULTS.socks_port),
 		listen: active.listen ?? '127.0.0.1',
 		pid: running ? pid : '',
 		idle_minutes: idleMinutes,

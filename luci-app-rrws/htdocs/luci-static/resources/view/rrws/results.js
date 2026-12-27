@@ -1,8 +1,10 @@
 'use strict';
 'require baseclass';
-'require ui';
 'require view.rrws.format as fmt';
 'require view.rrws.rpc as rrwsRpc';
+'require view.rrws.notify as rrwsNotify';
+
+var notify = rrwsNotify.show;
 
 // The result panel: summary line with node codes, sort bar, endpoint cards,
 // .conf export and result deletion. Receives the view instance so it can read
@@ -504,7 +506,7 @@ function renderResults(view, res) {
 					shownFile = 'rrws-' + r.endpoint.replace(/[^a-zA-Z0-9.-]/g, '_') + '.' + f[3];
 					return text;
 				}).catch(function(e) {
-					ui.addNotification(null, E('p', {}, String(e.message || e)), 'error');
+					notify(String(e.message || e), 'error');
 					throw e;
 				});
 			}

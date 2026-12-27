@@ -27,12 +27,11 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
-// Values the official client uses, copied from Diniboy1123/usque (internal/, so
-// not importable). The SNI never matches the endpoint address, which is why
-// usque pins the peer's public key instead of verifying the certificate.
+// The SNI never matches the endpoint address, which is why the peer is pinned
+// by public key instead of verifying the certificate.
 const (
 	masqueConnectURI  = "https://cloudflareaccess.com"
-	masqueDefaultSNI  = "consumer-masque.cloudflareclient.com"
+	masqueDefaultSNI  = "www.apple.com"
 	masqueKeepalive   = 30 * time.Second
 	masqueIdleTimeout = 5 * time.Second
 	// Cloudflare never signs the client certificate: it only carries the key

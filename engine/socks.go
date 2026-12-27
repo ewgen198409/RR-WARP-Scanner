@@ -21,7 +21,7 @@ import (
 
 const (
 	defaultSocksListen = "127.0.0.1"
-	defaultSocksPort   = 1080
+	defaultSocksPort   = 1090
 	socksTestingNote   = "For testing purposes ONLY."
 )
 
@@ -72,20 +72,35 @@ func runSocksCmd(ctx context.Context, opts options) error {
 		return err
 	}
 	defer tn.Close()
-	if !tn.handshake(ctx, endpoint, timeout) {
-		return fmt.Errorf("%s did not answer over %s - pick one a scan found working", endpoint, run.name)
-	}
 	// The same reason as the speedtest phase: gvisor allocates per packet, and this
 	// tunnel stays under traffic for as long as the process lives.
 	defer debug.SetGCPercent(debug.SetGCPercent(speedGCPercent))
 
+	// MASQUE endpoints flap: the scan retries each endpoint up to masqueAttempts
+	// times because a single CONNECT-IP attempt often fails even on a working
+	// endpoint. SOCKS must use the same retry policy and verify data on each
+	// successful handshake instead of giving up after one attempt.
+	var exit metaResult
+	var gotExit bool
+	for attempt := 0; attempt < max(tn.attempts(), 1); attempt++ {
+		if !tn.handshake(ctx, endpoint, timeout) {
+			continue
+		}
+		exit, gotExit = fetchExit(ctx, tn, timeout)
+		if gotExit {
+			break
+		}
+	}
+	if !gotExit {
+		return fmt.Errorf("%s did not pass the tunnel data check after %d attempt(s); rescan or choose another endpoint",
+			endpoint, max(tn.attempts(), 1))
+	}
 	ln, err := net.Listen("tcp", net.JoinHostPort(opts.listen, strconv.Itoa(opts.port)))
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
 
-	exit, gotExit := fetchExit(ctx, tn, timeout)
 	writeSocksBanner(os.Stderr, newConStyles(consoleRenderer(os.Stderr)), ln.Addr().String(), endpoint, run, exit, gotExit)
 
 	go func() {
